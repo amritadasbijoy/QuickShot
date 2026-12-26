@@ -202,6 +202,43 @@ final class AuditRegressionTests: XCTestCase {
         XCTAssertEqual(bytes(stitched), bytes(page.cropping(to: CGRect(x: 0, y: 0, width: 200, height: 760))!))
     }
 
+    func testFixedSideColumnsAppearOnceWhileMiddleScrolls() throws {
+        // Left 100 px and right 100 px stay still; the middle 200 px scrolls under them.
+        let feed = noisePage(width: 200, height: 900, blank: nil)
+        let menu = page(width: 100, height: 300) { x, y in x > 20 && x < 70 && y % 40 < 12 ? 40 : 230 }
+        func frame(_ offset: Int) -> CGImage {
+            let ctx = CGContext(
+                data: nil, width: 400, height: 300, bitsPerComponent: 8, bytesPerRow: 0,
+                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            )!
+            ctx.draw(menu, in: CGRect(x: 0, y: 0, width: 100, height: 300))
+            ctx.draw(view(of: feed, at: offset), in: CGRect(x: 100, y: 0, width: 200, height: 300))
+            ctx.draw(menu, in: CGRect(x: 300, y: 0, width: 100, height: 300))
+            return ctx.makeImage()!
+        }
+
+        let stitcher = FrameStitcher()
+        XCTAssertEqual(stitcher.append(frame: frame(0)), .initialized)
+        for step in 1...4 {
+            XCTAssertEqual(
+                stitcher.append(frame: frame(step * 100)),
+                .stitched(addedPixels: 100, totalHeight: 300 + step * 100)
+            )
+        }
+        XCTAssertEqual(stitcher.append(frame: frame(400)), .unchanged)
+
+        let result = try XCTUnwrap(stitcher.finalizeImage())
+        func part(_ image: CGImage, _ x: Int, _ y: Int, _ width: Int, _ height: Int) -> [UInt8] {
+            bytes(image.cropping(to: CGRect(x: x, y: y, width: width, height: height))!)
+        }
+        XCTAssertEqual(part(result, 100, 0, 200, 700), part(feed, 0, 0, 200, 700))
+        for x in [0, 300] {
+            XCTAssertEqual(part(result, x, 0, 100, 300), bytes(menu))
+            let below = part(result, x, 300, 100, 400)
+            XCTAssertTrue(stride(from: 0, to: below.count, by: 4).allSatisfy { below[$0] == 230 }, "Menu repeated below")
+        }
+    }
+
     func testRepeatingContentIsNotGuessed() {
         let stitcher = FrameStitcher()
         let stripes = stripedPage(width: 200, height: 900, period: 20)
