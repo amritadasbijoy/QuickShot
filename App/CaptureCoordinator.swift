@@ -14,6 +14,7 @@ final class CaptureCoordinator {
     let editorController = EditorWindowController()
     let videoRecorder = VideoRecorderEngine()
     let recordingPreviewController = RecordingPreviewWindowController()
+    let scrollingEngine = ScrollingCaptureEngine()
 
     var onOpenEditorRequested: ((CaptureItem, CGImage) -> Void)?
     var onOpenRecordingPreviewRequested: ((RecordingResult) -> Void)?
@@ -76,6 +77,16 @@ final class CaptureCoordinator {
                 self.handleCaptureError(error)
             }
         }
+
+        scrollingEngine.onFinished = { [weak self] outcome in
+            guard let self else { return }
+            switch outcome {
+            case .success(let result):
+                self.presentCaptureResult(result)
+            case .failure(let error):
+                self.handleCaptureError(error)
+            }
+        }
     }
 
     func start() {
@@ -115,7 +126,12 @@ final class CaptureCoordinator {
             pendingIntent = .recordVideo
             startInteractiveCapture(initialMode: .area)
         case .scrollingCapture:
-            toastHUD.show(message: "Scrolling capture is coming in Milestone 5")
+            if scrollingEngine.isRunning {
+                scrollingEngine.stop(deliverResult: true)
+                return
+            }
+            pendingIntent = .scrollingCapture
+            startInteractiveCapture(initialMode: .area)
         }
     }
 
@@ -237,6 +253,15 @@ final class CaptureCoordinator {
             defer { isCapturing = false }
             if intent == .recordVideo {
                 beginVideoRecording(target: .area(display: snapshot.display, pixelRect: pixelRect))
+                return
+            }
+            if intent == .scrollingCapture {
+                scrollingEngine.start(
+                    display: snapshot.display,
+                    pixelRect: pixelRect,
+                    initialMode: .manual,
+                    permissions: permissions
+                )
                 return
             }
             do {
