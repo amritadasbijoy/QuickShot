@@ -17,7 +17,7 @@ final class CaptureCoordinator {
     let scrollingEngine = ScrollingCaptureEngine()
 
     var onOpenEditorRequested: ((CaptureItem, CGImage) -> Void)?
-    var onOpenRecordingPreviewRequested: ((RecordingResult) -> Void)?
+    var onOpenRecordingPreviewRequested: ((RecordingResult, _ savedToHistory: Bool) -> Void)?
     var onRecordingStateChanged: (() -> Void)?
 
     private let stillEngine = StillCaptureEngine()
@@ -32,6 +32,7 @@ final class CaptureCoordinator {
     }
 
     private var isCapturing = false
+    private var isQuitting = false
     private var pendingIntent: PendingOverlayIntent = .stillCapture
 
     init(
@@ -72,10 +73,14 @@ final class CaptureCoordinator {
             self.onRecordingStateChanged?()
             switch outcome {
             case .success(let recording):
-                self.onOpenRecordingPreviewRequested?(recording)
+                self.handleFinishedRecording(recording)
             case .failure(let error):
                 self.handleCaptureError(error)
             }
+        }
+
+        scrollingEngine.onStoppedEarly = { [weak self] message in
+            self?.toastHUD.show(message: message, duration: 6)
         }
 
         scrollingEngine.onFinished = { [weak self] outcome in
@@ -85,6 +90,47 @@ final class CaptureCoordinator {
                 self.presentCaptureResult(result)
             case .failure(let error):
                 self.handleCaptureError(error)
+            }
+        }
+    }
+
+    /// Finishes a running recording so it is safely in History before the app quits.
+    func finishRecordingBeforeQuit() async {
+        isQuitting = true
+        await videoRecorder.stopRecording()
+    }
+
+    /// Saves the recording straight away, so closing the preview or quitting cannot lose it.
+    private func handleFinishedRecording(_ recording: RecordingResult) {
+        do {
+            let item = try history.saveMediaCapture(
+                kind: .video,
+                sourceFileURL: recording.fileURL,
+                thumbnailImage: recording.thumbnailImage,
+                pixelSize: recording.pixelSize,
+                scale: recording.scale,
+                duration: recording.duration,
+                maxSizeMB: settings.historyMaxSizeMB,
+                maxAgeDays: settings.historyMaxAgeDays,
+                moveSource: true
+            )
+            guard !isQuitting else { return }
+            let saved = RecordingResult(
+                fileURL: history.fileURL(for: item),
+                duration: recording.duration,
+                pixelSize: recording.pixelSize,
+                scale: recording.scale,
+                thumbnailImage: recording.thumbnailImage
+            )
+            onOpenRecordingPreviewRequested?(saved, true)
+        } catch {
+            if isQuitting {
+                presentInfoAlert(
+                    title: "Recording Not Saved to History",
+                    message: "\(error.localizedDescription)\n\nThe video is still here:\n\(recording.fileURL.path)"
+                )
+            } else {
+                onOpenRecordingPreviewRequested?(recording, false)
             }
         }
     }
@@ -343,11 +389,16 @@ final class CaptureCoordinator {
         if settings.autoCopyToClipboard {
             StillCaptureEngine.copyToClipboard(image: result.image, scale: result.scale)
         }
-        let historyItem = try? history.saveImageCapture(
-            result,
-            maxSizeMB: settings.historyMaxSizeMB,
-            maxAgeDays: settings.historyMaxAgeDays
-        )
+        var historyItem: CaptureItem?
+        do {
+            historyItem = try history.saveImageCapture(
+                result,
+                maxSizeMB: settings.historyMaxSizeMB,
+                maxAgeDays: settings.historyMaxAgeDays
+            )
+        } catch {
+            toastHUD.show(message: "Not saved to History: \(error.localizedDescription)", duration: 6)
+        }
         quickAccessManager.present(
             result: result,
             historyItem: historyItem,

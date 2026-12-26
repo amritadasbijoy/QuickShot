@@ -203,6 +203,32 @@ struct CaptureItem: Identifiable, Codable, Equatable, Sendable {
     var document: AnnotationDocument?
 }
 
+extension CaptureItem {
+    /// Item for a capture that could not be saved to history, so it can still be edited and exported.
+    init(unsaved result: CapturedImageResult) {
+        self.init(
+            id: result.id,
+            schemaVersion: Self.currentSchemaVersion,
+            createdAt: result.createdAt,
+            kind: .image,
+            fileName: "\(result.id.uuidString).png",
+            thumbnailName: "\(result.id.uuidString)-thumb.png",
+            pixelSize: result.pixelSize,
+            scale: result.scale,
+            duration: nil,
+            document: nil
+        )
+    }
+}
+
+enum HistoryStoreError: LocalizedError {
+    case itemNotFound
+
+    var errorDescription: String? {
+        "This capture is not in QuickShot History."
+    }
+}
+
 // MARK: - Local History Store
 
 @MainActor
@@ -305,7 +331,7 @@ final class HistoryStore: ObservableObject {
 
         items.insert(item, at: 0)
         enforceLimits(maxSizeMB: maxSizeMB, maxAgeDays: maxAgeDays)
-        persistIndex()
+        try writeIndex()
         return item
     }
 
@@ -320,7 +346,8 @@ final class HistoryStore: ObservableObject {
         scale: CGFloat,
         duration: TimeInterval,
         maxSizeMB: Double,
-        maxAgeDays: Int
+        maxAgeDays: Int,
+        moveSource: Bool = false
     ) throws -> CaptureItem {
         ensureDirectories()
         let ext = (kind == .gif) ? "gif" : "mp4"
@@ -331,7 +358,11 @@ final class HistoryStore: ObservableObject {
         if FileManager.default.fileExists(atPath: destination.path) {
             try FileManager.default.removeItem(at: destination)
         }
-        try FileManager.default.copyItem(at: sourceFileURL, to: destination)
+        if moveSource {
+            try FileManager.default.moveItem(at: sourceFileURL, to: destination)
+        } else {
+            try FileManager.default.copyItem(at: sourceFileURL, to: destination)
+        }
 
         if let thumbnailImage, let thumbData = Self.makeThumbnailPNG(from: thumbnailImage, maxPixelDimension: 420) {
             try? thumbData.write(to: thumbnailsDirectory.appendingPathComponent(thumbName), options: .atomic)
@@ -352,7 +383,7 @@ final class HistoryStore: ObservableObject {
 
         items.insert(item, at: 0)
         enforceLimits(maxSizeMB: maxSizeMB, maxAgeDays: maxAgeDays)
-        persistIndex()
+        try writeIndex()
         return item
     }
 
@@ -365,19 +396,26 @@ final class HistoryStore: ObservableObject {
     /// Replaces the stored base image and thumbnail with a flattened redacted image
     /// and clears the annotation document so original pixels are permanently gone.
     func replaceBaseImageWithFlattened(_ flattened: CGImage, for itemID: UUID) throws {
-        guard let index = items.firstIndex(where: { $0.id == itemID }) else { return }
+        guard let index = items.firstIndex(where: { $0.id == itemID }) else {
+            throw HistoryStoreError.itemNotFound
+        }
         let item = items[index]
         let pngData = try StillCaptureEngine.encodePNG(image: flattened)
         try pngData.write(to: fileURL(for: item), options: .atomic)
 
+        // Remove the old thumbnail first: it still shows the original pixels.
+        let thumbnail = thumbnailURL(for: item)
+        if FileManager.default.fileExists(atPath: thumbnail.path) {
+            try FileManager.default.removeItem(at: thumbnail)
+        }
         if let thumbData = Self.makeThumbnailPNG(from: flattened, maxPixelDimension: 420) {
-            try? thumbData.write(to: thumbnailURL(for: item), options: .atomic)
+            try? thumbData.write(to: thumbnail, options: .atomic)
         }
 
         var updated = item
         updated.document = nil
         items[index] = updated
-        persistIndex()
+        try writeIndex()
     }
 
     func loadCGImage(for item: CaptureItem) -> CGImage? {
@@ -417,15 +455,16 @@ final class HistoryStore: ObservableObject {
             items.removeAll { $0.createdAt < cutoff }
         }
 
-        // 2. Total size limit (remove oldest first)
+        // 2. Total size limit (remove oldest first). An item that is bigger than the whole limit
+        //    is not counted, so one long recording cannot push out every other capture.
         let maxBytes = Int64(max(1.0, maxSizeMB) * 1024.0 * 1024.0)
-        var totalBytes = items.reduce(Int64(0)) { $0 + fileByteSize(for: $1) }
-        while totalBytes > maxBytes, items.count > 1 {
-            guard let oldest = items.popLast() else { break }
-            let size = fileByteSize(for: oldest)
-            try? FileManager.default.removeItem(at: fileURL(for: oldest))
-            try? FileManager.default.removeItem(at: thumbnailURL(for: oldest))
-            totalBytes -= size
+        let counted = items.map { (item: $0, size: fileByteSize(for: $0)) }.filter { $0.size <= maxBytes }
+        var totalBytes = counted.reduce(Int64(0)) { $0 + $1.size }
+        for entry in counted.reversed() where totalBytes > maxBytes {
+            try? FileManager.default.removeItem(at: fileURL(for: entry.item))
+            try? FileManager.default.removeItem(at: thumbnailURL(for: entry.item))
+            items.removeAll { $0.id == entry.item.id }
+            totalBytes -= entry.size
         }
 
         persistIndex()
@@ -444,12 +483,14 @@ final class HistoryStore: ObservableObject {
     }
 
     private func persistIndex() {
+        try? writeIndex()
+    }
+
+    private func writeIndex() throws {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
-        if let data = try? encoder.encode(items) {
-            try? data.write(to: indexURL, options: .atomic)
-        }
+        try encoder.encode(items).write(to: indexURL, options: .atomic)
     }
 
     static func makeThumbnailPNG(from image: CGImage, maxPixelDimension: CGFloat) -> Data? {

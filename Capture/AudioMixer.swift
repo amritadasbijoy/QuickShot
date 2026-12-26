@@ -6,7 +6,7 @@ import Foundation
 /// produces no frozen gap in video or audio tracks.
 struct TimestampShifter: Sendable {
     private(set) var isPaused: Bool = false
-    private var pauseBeganPTS: CMTime?
+    private(set) var pauseBeganPTS: CMTime?
     private(set) var accumulatedPauseOffset: CMTime = .zero
 
     mutating func pause(at pts: CMTime) {
@@ -35,8 +35,23 @@ final class AudioMixer: @unchecked Sendable {
     let targetChannels: Int = 2
 
     private let lock = NSLock()
-    private var micRingBuffer: [Float] = []
-    private let maxMicBufferSamples = 48_000 * 2 * 2 // 2 seconds stereo safety cap
+
+    /// Interleaved stereo samples placed on a shared 48 kHz timeline.
+    private struct Chunk {
+        let start: Int64
+        let samples: [Float]
+        var end: Int64 { start + Int64(samples.count / 2) }
+    }
+
+    private var micChunks: [Chunk] = []
+    private var micEnd: Int64?
+    private var pendingSystem: [(pts: CMTime, chunk: Chunk)] = []
+
+    /// How long system audio waits for late microphone audio before it is written without it.
+    private let maxMicWaitFrames: Int64 = 14_400 // 0.3 s
+    private let maxMicBacklogFrames: Int64 = 96_000 // 2 s safety cap
+    /// Smaller timestamp jitter than this is treated as continuous audio.
+    private let micSnapFrames: Int64 = 480 // 10 ms
 
     /// Pure mixing helper: sums system and mic stereo Float32 arrays with soft clipping.
     static func mixFloatSamples(system: [Float], mic: [Float]) -> [Float] {
@@ -51,49 +66,84 @@ final class AudioMixer: @unchecked Sendable {
         return output
     }
 
-    func pushMicrophoneBuffer(_ sampleBuffer: CMSampleBuffer) {
+    func pushMicrophone(_ sampleBuffer: CMSampleBuffer, adjustedPTS: CMTime) {
         guard let samples = extractStereoFloatSamples(from: sampleBuffer) else { return }
+        pushMicrophone(samples: samples, pts: adjustedPTS)
+    }
+
+    func pushSystem(_ sampleBuffer: CMSampleBuffer, adjustedPTS: CMTime) {
+        guard let samples = extractStereoFloatSamples(from: sampleBuffer) else { return }
+        pushSystem(samples: samples, pts: adjustedPTS)
+    }
+
+    func pushMicrophone(samples: [Float], pts: CMTime) {
         lock.lock()
-        micRingBuffer.append(contentsOf: samples)
-        if micRingBuffer.count > maxMicBufferSamples {
-            micRingBuffer.removeFirst(micRingBuffer.count - maxMicBufferSamples)
+        defer { lock.unlock() }
+        var start = frameIndex(for: pts)
+        if let micEnd, abs(start - micEnd) <= micSnapFrames {
+            start = micEnd
         }
-        lock.unlock()
+        let chunk = Chunk(start: start, samples: samples)
+        micChunks.append(chunk)
+        micEnd = chunk.end
+        micChunks.removeAll { $0.end < chunk.end - maxMicBacklogFrames }
     }
 
-    /// Mixes queued mic samples into a system audio buffer and returns a single-track stereo CMSampleBuffer.
-    func mixWithSystemAudio(_ systemBuffer: CMSampleBuffer, adjustedPTS: CMTime, mixMicrophone: Bool) -> CMSampleBuffer? {
-        guard let systemSamples = extractStereoFloatSamples(from: systemBuffer) else { return nil }
+    func pushSystem(samples: [Float], pts: CMTime) {
+        lock.lock()
+        defer { lock.unlock() }
+        pendingSystem.append((pts, Chunk(start: frameIndex(for: pts), samples: samples)))
+    }
 
-        let finalSamples: [Float]
-        if mixMicrophone {
-            lock.lock()
-            let available = min(systemSamples.count, micRingBuffer.count)
-            let micSlice: [Float]
-            if available > 0 {
-                micSlice = Array(micRingBuffer.prefix(available))
-                micRingBuffer.removeFirst(available)
-            } else {
-                micSlice = []
+    /// Returns system audio with the microphone mixed in at matching timestamps.
+    /// System audio is held back briefly so late microphone audio is not lost.
+    func drain(flush: Bool) -> [(samples: [Float], pts: CMTime)] {
+        lock.lock()
+        defer { lock.unlock() }
+        var output: [(samples: [Float], pts: CMTime)] = []
+        while let head = pendingSystem.first, let newest = pendingSystem.last {
+            let micCaughtUp = micEnd.map { $0 >= head.chunk.end } ?? false
+            let waitedTooLong = newest.chunk.end - head.chunk.end >= maxMicWaitFrames
+            guard flush || micCaughtUp || waitedTooLong else { break }
+
+            pendingSystem.removeFirst()
+            let mic = microphoneSamples(alignedTo: head.chunk)
+            output.append((Self.mixFloatSamples(system: head.chunk.samples, mic: mic), head.pts))
+            micChunks.removeAll { $0.end <= head.chunk.end }
+        }
+        return output
+    }
+
+    private func microphoneSamples(alignedTo target: Chunk) -> [Float] {
+        var aligned = [Float](repeating: 0, count: target.samples.count)
+        for chunk in micChunks {
+            let from = max(chunk.start, target.start)
+            let to = min(chunk.end, target.end)
+            guard from < to else { continue }
+            let source = Int(from - chunk.start) * 2
+            let destination = Int(from - target.start) * 2
+            for i in 0..<(Int(to - from) * 2) {
+                aligned[destination + i] = chunk.samples[source + i]
             }
-            lock.unlock()
-            finalSamples = Self.mixFloatSamples(system: systemSamples, mic: micSlice)
-        } else {
-            finalSamples = systemSamples
         }
-
-        return makeStereoCMSampleBuffer(from: finalSamples, pts: adjustedPTS)
+        return aligned
     }
 
-    /// Used when only microphone recording is enabled (no system audio).
-    func normalizeMicrophoneOnly(_ micBuffer: CMSampleBuffer, adjustedPTS: CMTime) -> CMSampleBuffer? {
-        guard let samples = extractStereoFloatSamples(from: micBuffer) else { return nil }
+    private func frameIndex(for pts: CMTime) -> Int64 {
+        CMTimeConvertScale(pts, timescale: CMTimeScale(targetSampleRate), method: .default).value
+    }
+
+    /// Used when only one audio source is recorded.
+    func normalize(_ buffer: CMSampleBuffer, adjustedPTS: CMTime) -> CMSampleBuffer? {
+        guard let samples = extractStereoFloatSamples(from: buffer) else { return nil }
         return makeStereoCMSampleBuffer(from: samples, pts: adjustedPTS)
     }
 
     func clear() {
         lock.lock()
-        micRingBuffer.removeAll()
+        micChunks.removeAll()
+        micEnd = nil
+        pendingSystem.removeAll()
         lock.unlock()
     }
 
@@ -202,7 +252,7 @@ final class AudioMixer: @unchecked Sendable {
         return stereo
     }
 
-    private func makeStereoCMSampleBuffer(from interleavedStereo: [Float], pts: CMTime) -> CMSampleBuffer? {
+    func makeStereoCMSampleBuffer(from interleavedStereo: [Float], pts: CMTime) -> CMSampleBuffer? {
         let frameCount = interleavedStereo.count / 2
         guard frameCount > 0 else { return nil }
 

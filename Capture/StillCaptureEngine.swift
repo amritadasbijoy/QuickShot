@@ -281,6 +281,17 @@ final class StillCaptureEngine {
         return fileURL
     }
 
+    /// Removes the temporary drag copies of one capture.
+    static func removeTempDragPNGs(for id: UUID) throws {
+        let dir = SettingsStore.tempDragDirectory
+        guard FileManager.default.fileExists(atPath: dir.path) else { return }
+        let suffix = "-\(id.uuidString.prefix(6)).png"
+        for file in try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
+        where file.lastPathComponent.hasSuffix(suffix) {
+            try FileManager.default.removeItem(at: file)
+        }
+    }
+
     static func copyToClipboard(image: CGImage, scale: CGFloat) {
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()

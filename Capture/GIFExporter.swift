@@ -220,6 +220,7 @@ final class RecordingPreviewWindowController {
 
     func present(
         result: RecordingResult,
+        savedToHistory: Bool,
         history: HistoryStore,
         settings: SettingsStore,
         onRegisterWindow: @escaping (NSWindow) -> Void,
@@ -228,8 +229,9 @@ final class RecordingPreviewWindowController {
         let id = UUID()
         let view = RecordingPreviewView(
             result: result,
+            savedToHistory: savedToHistory,
             onSaveToHistory: { kind, fileURL, duration in
-                _ = try? history.saveMediaCapture(
+                _ = try history.saveMediaCapture(
                     kind: kind,
                     sourceFileURL: fileURL,
                     thumbnailImage: result.thumbnailImage,
@@ -265,7 +267,8 @@ final class RecordingPreviewWindowController {
 
 private struct RecordingPreviewView: View {
     let result: RecordingResult
-    let onSaveToHistory: (CaptureKind, URL, TimeInterval) -> Void
+    let savedToHistory: Bool
+    let onSaveToHistory: (CaptureKind, URL, TimeInterval) throws -> Void
 
     @State private var player: AVPlayer
     @State private var trimStart: Double = 0
@@ -283,8 +286,16 @@ private struct RecordingPreviewView: View {
         return ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
     }
 
-    init(result: RecordingResult, onSaveToHistory: @escaping (CaptureKind, URL, TimeInterval) -> Void) {
+    init(
+        result: RecordingResult,
+        savedToHistory: Bool,
+        onSaveToHistory: @escaping (CaptureKind, URL, TimeInterval) throws -> Void
+    ) {
         self.result = result
+        self.savedToHistory = savedToHistory
+        _statusText = State(initialValue: savedToHistory
+            ? "Saved in History"
+            : "Could not save to History. Use Save MP4… to keep this video.")
         self.onSaveToHistory = onSaveToHistory
         _player = State(initialValue: AVPlayer(url: result.fileURL))
         _trimEnd = State(initialValue: max(0.2, result.duration))
@@ -401,6 +412,15 @@ private struct RecordingPreviewView: View {
         .padding(14)
     }
 
+    private func addToHistory(_ kind: CaptureKind, _ url: URL, savedText: String) {
+        do {
+            try onSaveToHistory(kind, url, selectedDuration)
+            statusText = savedText
+        } catch {
+            statusText = "\(savedText), but not added to History: \(error.localizedDescription)"
+        }
+    }
+
     private func saveMP4() {
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.mpeg4Movie]
@@ -423,9 +443,12 @@ private struct RecordingPreviewView: View {
                     }
                     try FileManager.default.copyItem(at: result.fileURL, to: dest)
                 }
-                onSaveToHistory(.video, dest, selectedDuration)
                 lastSavedURL = dest
-                statusText = "Saved MP4"
+                if needsTrim || !savedToHistory {
+                    addToHistory(.video, dest, savedText: "Saved MP4")
+                } else {
+                    statusText = "Saved MP4" // the full recording is already in History
+                }
             } catch {
                 statusText = "Save failed: \(error.localizedDescription)"
             }
@@ -457,9 +480,8 @@ private struct RecordingPreviewView: View {
                 await MainActor.run {
                     self.exportProgress = nil
                     self.exportTask = nil
-                    self.onSaveToHistory(.gif, dest, self.selectedDuration)
                     self.lastSavedURL = dest
-                    self.statusText = "Saved GIF"
+                    self.addToHistory(.gif, dest, savedText: "Saved GIF")
                 }
             } catch {
                 await MainActor.run {

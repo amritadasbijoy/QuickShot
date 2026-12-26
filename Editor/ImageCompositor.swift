@@ -19,15 +19,8 @@ enum ImageCompositor {
         let annotated = renderAnnotations(onto: baseImage, document: document, colorSpace: colorSpace)
 
         // 2. Apply non-destructive crop (annotations keep original image pixel coordinates)
-        var working = annotated
-        if let cropRect = document.cropRect {
-            let bounds = CGRect(x: 0, y: 0, width: annotated.width, height: annotated.height)
-            let clamped = cropRect.standardized.integral.intersection(bounds)
-            if !clamped.isNull, clamped.width >= 2, clamped.height >= 2,
-               let cropped = annotated.cropping(to: clamped) {
-                working = cropped
-            }
-        }
+        let visible = visibleRect(imageWidth: annotated.width, imageHeight: annotated.height, cropRect: document.cropRect)
+        let working = annotated.cropping(to: visible) ?? annotated
 
         // 3. Apply background & framing if enabled
         guard let background = document.background, background.isEnabled else {
@@ -35,6 +28,15 @@ enum ImageCompositor {
         }
 
         return renderBackground(around: working, style: background, colorSpace: colorSpace)
+    }
+
+    /// Part of the base image that is shown after cropping (image pixels, top-left origin).
+    static func visibleRect(imageWidth: Int, imageHeight: Int, cropRect: CGRect?) -> CGRect {
+        let bounds = CGRect(x: 0, y: 0, width: imageWidth, height: imageHeight)
+        guard let cropRect else { return bounds }
+        let clamped = cropRect.standardized.integral.intersection(bounds)
+        guard !clamped.isNull, clamped.width >= 2, clamped.height >= 2 else { return bounds }
+        return clamped
     }
 
     // MARK: - Step 1: Annotations (Top-Left Image Pixels)

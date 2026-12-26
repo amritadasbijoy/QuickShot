@@ -40,9 +40,7 @@ final class QuickAccessManager {
             },
             onAnnotate: onAnnotateRequested.map { handler in
                 { [weak self] panel in
-                    if let historyItem {
-                        handler(historyItem, result)
-                    }
+                    handler(historyItem ?? CaptureItem(unsaved: result), result)
                     self?.dismiss(panel: panel, deleteTempFile: false)
                 }
             },

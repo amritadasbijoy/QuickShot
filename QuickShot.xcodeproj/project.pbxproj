@@ -45,6 +45,7 @@
 		D51332CD4F7B7348F67B190D /* Vision.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 8AC3282E45EE5C6D2B8129A7 /* Vision.framework */; };
 		E2211D3B3465F4151C0ABB1A /* SettingsStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = BBC535A6562B43F31C75D56A /* SettingsStore.swift */; };
 		E48EBCA54EE6ED592A9627DB /* AVKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = B241214737936EB77D99FBD5 /* AVKit.framework */; };
+		F12B5BCEBB824AF0A583F255 /* AuditRegressionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 21BD2BC62716D1DD746722D5 /* AuditRegressionTests.swift */; };
 		F3E7B424525D485A05031A24 /* CoreImage.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = A194E836991E7C3AAD54CD33 /* CoreImage.framework */; };
 		F5F17BB9F734C743FB9C5ABB /* CoreMedia.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 0C04A0FD12B9F9D3187CD4AB /* CoreMedia.framework */; };
 		FC60CD0AF8D2589C9226A7A9 /* VideoRecorderEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 478B081AF75DF80072D447DF /* VideoRecorderEngine.swift */; };
@@ -69,6 +70,7 @@
 		183E9DD8E9EE1278BB89F0DA /* QuickShot.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = QuickShot.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		1EC4AF2FD4DE5DEBD67F0F3C /* FrameStitcherTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FrameStitcherTests.swift; sourceTree = "<group>"; };
 		211E47A3BDE311EFD7CC99F8 /* ScrollingCaptureEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScrollingCaptureEngine.swift; sourceTree = "<group>"; };
+		21BD2BC62716D1DD746722D5 /* AuditRegressionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AuditRegressionTests.swift; sourceTree = "<group>"; };
 		2C231C44663D774382DE2B7F /* ScreenCaptureKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = ScreenCaptureKit.framework; path = System/Library/Frameworks/ScreenCaptureKit.framework; sourceTree = SDKROOT; };
 		2F04933BEE4E38E68541B4FE /* Accelerate.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Accelerate.framework; path = System/Library/Frameworks/Accelerate.framework; sourceTree = SDKROOT; };
 		3028C285F68196889C40117C /* Carbon.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Carbon.framework; path = System/Library/Frameworks/Carbon.framework; sourceTree = SDKROOT; };
@@ -203,6 +205,7 @@
 			isa = PBXGroup;
 			children = (
 				7BF5ED434F5C0EB226BFDD66 /* AnnotationDocumentTests.swift */,
+				21BD2BC62716D1DD746722D5 /* AuditRegressionTests.swift */,
 				168C7E357170CAC4B14E8889 /* CoordinateSpaceTests.swift */,
 				1EC4AF2FD4DE5DEBD67F0F3C /* FrameStitcherTests.swift */,
 				AB4F7B5711C20CE6FC9DAE03 /* ImageCompositorTests.swift */,
@@ -383,6 +386,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				7BD7BE0EF1633BB9A9E90540 /* AnnotationDocumentTests.swift in Sources */,
+				F12B5BCEBB824AF0A583F255 /* AuditRegressionTests.swift in Sources */,
 				757D5F622D529544EA82B8F9 /* CoordinateSpaceTests.swift in Sources */,
 				40CE8E45D536CA82054C6C3E /* FrameStitcherTests.swift in Sources */,
 				5E048056ED807637BCA57D71 /* ImageCompositorTests.swift in Sources */,

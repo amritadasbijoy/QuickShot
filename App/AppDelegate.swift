@@ -7,7 +7,10 @@ import SwiftUI
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var statusItem: NSStatusItem?
-    private let coordinator = CaptureCoordinator()
+    private lazy var coordinator = CaptureCoordinator()
+    private var isFinishingBeforeQuit = false
+    /// Unit tests launch this app as their host; it must not touch the real history or hotkeys then.
+    private static let isRunningTests = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
     private var settingsWindow: NSWindow?
     private var welcomeWindow: NSWindow?
     private var historyPopover: NSPopover?
@@ -23,6 +26,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        guard !Self.isRunningTests else { return }
         coordinator.onOpenEditorRequested = { [weak self] item, image in
             guard let self else { return }
             self.coordinator.editorController.openEditor(
@@ -38,10 +42,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 windowDelegate: self
             )
         }
-        coordinator.onOpenRecordingPreviewRequested = { [weak self] recording in
+        coordinator.onOpenRecordingPreviewRequested = { [weak self] recording, savedToHistory in
             guard let self else { return }
             self.coordinator.recordingPreviewController.present(
                 result: recording,
+                savedToHistory: savedToHistory,
                 history: self.coordinator.history,
                 settings: self.coordinator.settings,
                 onRegisterWindow: { [weak self] window in
@@ -69,15 +74,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    func applicationWillTerminate(_ notification: Notification) {
-        if coordinator.videoRecorder.isRecording {
-            let semaphore = DispatchSemaphore(value: 0)
-            Task { @MainActor in
-                await self.coordinator.videoRecorder.stopRecording()
-                semaphore.signal()
-            }
-            _ = semaphore.wait(timeout: .now() + 3.0)
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard !Self.isRunningTests, coordinator.videoRecorder.isBusy else { return .terminateNow }
+        guard !isFinishingBeforeQuit else { return .terminateLater }
+        isFinishingBeforeQuit = true
+        Task { @MainActor in
+            await coordinator.finishRecordingBeforeQuit()
+            sender.reply(toApplicationShouldTerminate: true)
         }
+        return .terminateLater
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {

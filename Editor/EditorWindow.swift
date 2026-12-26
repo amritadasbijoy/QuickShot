@@ -37,9 +37,12 @@ final class EditorWindowController {
                 onOCR(rendered)
             },
             onDeleteOriginalRedacted: { flattened in
-                try? history.replaceBaseImageWithFlattened(flattened, for: item.id)
+                try history.replaceBaseImageWithFlattened(flattened, for: item.id)
                 viewModel.baseImage = flattened
                 viewModel.document = AnnotationDocument()
+                // Old undo steps belong to the image that is now gone.
+                viewModel.undoManager.removeAllActions()
+                try StillCaptureEngine.removeTempDragPNGs(for: item.id)
             }
         )
 
@@ -70,7 +73,7 @@ private struct EditorRootView: View {
     @ObservedObject var viewModel: EditorViewModel
     let onPersistDocument: (AnnotationDocument) -> Void
     let onOCR: () -> Void
-    let onDeleteOriginalRedacted: (CGImage) -> Void
+    let onDeleteOriginalRedacted: (CGImage) throws -> Void
 
     @State private var showDeleteOriginalConfirm = false
     @State private var statusMessage: String?
@@ -269,8 +272,12 @@ private struct EditorRootView: View {
         ) {
             Button("Delete Original & Flatten", role: .destructive) {
                 let flattened = viewModel.renderedPreview()
-                onDeleteOriginalRedacted(flattened)
-                statusMessage = "Original replaced with flattened redacted image"
+                do {
+                    try onDeleteOriginalRedacted(flattened)
+                    statusMessage = "Original replaced with flattened redacted image"
+                } catch {
+                    statusMessage = "Original NOT fully deleted: \(error.localizedDescription)"
+                }
             }
             Button("Cancel", role: .cancel) {}
         } message: {

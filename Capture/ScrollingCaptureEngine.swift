@@ -17,6 +17,52 @@ enum ScrollingCaptureMode: String, CaseIterable, Identifiable {
     }
 }
 
+/// Decides what auto-scroll does after each frame, so it always ends.
+struct AutoScrollPolicy {
+    enum Action: Equatable {
+        case scroll(fraction: Double) // of the region height; negative scrolls back up
+        case wait
+        case finishAtEnd
+        case finishLost
+    }
+
+    private static let normalStep = 0.35
+    private var step = AutoScrollPolicy.normalStep
+    private var unchangedCount = 0
+    private var failedMatches = 0
+    private var justScrolledBack = false
+
+    mutating func next(after outcome: StitchFrameOutcome) -> Action {
+        switch outcome {
+        case .initialized, .stitched:
+            self = AutoScrollPolicy()
+            return .scroll(fraction: step)
+
+        case .unchanged:
+            if justScrolledBack {
+                // Back at the last good position: go on with the smaller step.
+                justScrolledBack = false
+                return .scroll(fraction: step)
+            }
+            unchangedCount += 1
+            return unchangedCount >= 2 ? .finishAtEnd : .scroll(fraction: step)
+
+        case .lowConfidence:
+            unchangedCount = 0
+            failedMatches += 1
+            if failedMatches == 1 { return .wait } // the page may still be moving
+            if failedMatches >= 6 { return .finishLost }
+            let back = step
+            step = max(0.1, step / 2)
+            justScrolledBack = true
+            return .scroll(fraction: -back)
+
+        case .maxHeightReached:
+            return .finishAtEnd
+        }
+    }
+}
+
 /// Captures long scrolling content in Manual or Auto-Scroll mode and stitches frames via `FrameStitcher`.
 @MainActor
 final class ScrollingCaptureEngine: ObservableObject {
@@ -27,6 +73,8 @@ final class ScrollingCaptureEngine: ObservableObject {
     @Published private(set) var statusMessage: String = "Scroll slowly inside the selected region"
 
     var onFinished: ((Result<CapturedImageResult, Error>) -> Void)?
+    /// Called when auto-scroll had to stop before the end of the page.
+    var onStoppedEarly: ((String) -> Void)?
 
     private var display: DisplayGeometry?
     private var pixelRect: CGRect = .zero
@@ -108,7 +156,7 @@ final class ScrollingCaptureEngine: ObservableObject {
         captureTask?.cancel()
         captureTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            var consecutiveUnchanged = 0
+            var autoScroll = AutoScrollPolicy()
 
             while !Task.isCancelled && self.isRunning {
                 do {
@@ -122,7 +170,6 @@ final class ScrollingCaptureEngine: ObservableObject {
                         case .initialized:
                             self.framesStitched = 1
                             self.totalHeightPixels = frame.height
-                            consecutiveUnchanged = 0
 
                         case .stitched(_, let totalHeight):
                             self.framesStitched += 1
@@ -130,29 +177,41 @@ final class ScrollingCaptureEngine: ObservableObject {
                             self.statusMessage = self.mode == .manual
                                 ? "Stitched \(self.framesStitched) frames (\(totalHeight) px)"
                                 : "Auto-scrolling… \(totalHeight) px"
-                            consecutiveUnchanged = 0
 
                         case .unchanged:
-                            if self.mode == .auto {
-                                consecutiveUnchanged += 1
-                                if consecutiveUnchanged >= 2 {
-                                    self.stop(deliverResult: true)
-                                    return
-                                }
-                            }
+                            break
 
                         case .lowConfidence:
-                            self.statusMessage = "Match confidence low — scroll more slowly"
+                            self.statusMessage = self.mode == .manual
+                                ? "Can't match this part — scroll back up a little, then slowly down"
+                                : "Lost position — trying again…"
 
                         case .maxHeightReached:
                             self.statusMessage = "Maximum height reached"
                             self.stop(deliverResult: true)
                             return
                         }
+
+                        if self.mode == .auto {
+                            switch autoScroll.next(after: outcome) {
+                            case .scroll(let fraction):
+                                self.sendAutoScrollEvent(fraction: fraction)
+                            case .wait:
+                                break
+                            case .finishAtEnd:
+                                self.stop(deliverResult: true)
+                                return
+                            case .finishLost:
+                                self.stop(deliverResult: true)
+                                self.onStoppedEarly?("Auto-scroll stopped early. The bottom of the page may be missing.")
+                                return
+                            }
+                        } else {
+                            autoScroll = AutoScrollPolicy()
+                        }
                     }
 
                     if self.mode == .auto {
-                        self.sendAutoScrollEvent()
                         try? await Task.sleep(for: .milliseconds(300))
                     } else {
                         try? await Task.sleep(for: .milliseconds(160))
@@ -192,19 +251,20 @@ final class ScrollingCaptureEngine: ObservableObject {
         return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
     }
 
-    private func sendAutoScrollEvent() {
+    private func sendAutoScrollEvent(fraction: Double) {
         guard let display else { return }
         // Place cursor at center of region in Quartz global coordinates before scrolling
         let quartzRect = CoordinateSpace.imagePixelsToQuartzGlobal(pixelRect, in: display)
         let centerQuartz = CGPoint(x: quartzRect.midX, y: quartzRect.midY)
         CGWarpMouseCursorPosition(centerQuartz)
 
-        let stepPixels = max(60, Int((quartzRect.height * 0.35).rounded()))
+        let distance = max(20, (quartzRect.height * abs(fraction)).rounded())
+        let stepPixels = Int32(fraction < 0 ? -distance : distance)
         if let event = CGEvent(
             scrollWheelEvent2Source: nil,
             units: .pixel,
             wheelCount: 1,
-            wheel1: Int32(-stepPixels),
+            wheel1: -stepPixels,
             wheel2: 0,
             wheel3: 0
         ) {

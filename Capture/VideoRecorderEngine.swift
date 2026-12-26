@@ -78,6 +78,15 @@ final class VideoRecorderEngine: NSObject, ObservableObject {
     private var currentOutputURL: URL?
     private var currentPixelSize: CGSize = .zero
     private var currentScale: CGFloat = 1.0
+    private var stopTask: Task<Void, Never>?
+
+    /// True while recording or while the finished file is still being written.
+    var isBusy: Bool { isRecording || stopTask != nil }
+
+    /// Current time on the clock ScreenCaptureKit uses for its timestamps.
+    private var captureClockNow: CMTime {
+        CMClockGetTime(stream?.synchronizationClock ?? CMClockGetHostTimeClock())
+    }
 
     private let videoQueue = DispatchQueue(label: "com.amrita.quickshot.video", qos: .userInitiated)
     private let audioQueue = DispatchQueue(label: "com.amrita.quickshot.audio", qos: .userInitiated)
@@ -103,7 +112,7 @@ final class VideoRecorderEngine: NSObject, ObservableObject {
         captureMicrophone: Bool,
         codec: VideoCodecOption
     ) async throws {
-        guard !isRecording else { throw VideoRecorderError.alreadyRecording }
+        guard !isBusy else { throw VideoRecorderError.alreadyRecording }
 
         let freeMB = Self.availableDiskSpaceMB()
         if freeMB < 500 {
@@ -169,7 +178,7 @@ final class VideoRecorderEngine: NSObject, ObservableObject {
         }
 
         config.minimumFrameInterval = CMTime(value: 1, timescale: 60)
-        config.queueDepth = 5
+        config.queueDepth = 6 // one frame is held to repeat while the screen is still
         config.pixelFormat = kCVPixelFormatType_32BGRA
         config.showsCursor = true
         config.capturesAudio = captureSystemAudio
@@ -233,11 +242,11 @@ final class VideoRecorderEngine: NSObject, ObservableObject {
     func togglePause() {
         guard isRecording, let state = writerState else { return }
         if isPaused {
-            state.setPaused(false)
+            state.setPaused(false, at: captureClockNow)
             isPaused = false
             activeStartDate = Date()
         } else {
-            state.setPaused(true)
+            state.setPaused(true, at: captureClockNow)
             if let start = activeStartDate {
                 accumulatedActiveTime += Date().timeIntervalSince(start)
             }
@@ -246,8 +255,21 @@ final class VideoRecorderEngine: NSObject, ObservableObject {
         }
     }
 
+    /// Stops and finishes the file. Extra callers wait for the same file to be finished.
     func stopRecording() async {
+        if let stopTask {
+            await stopTask.value
+            return
+        }
         guard isRecording else { return }
+        let task = Task { await self.finishRecording() }
+        stopTask = task
+        await task.value
+    }
+
+    private func finishRecording() async {
+        defer { stopTask = nil }
+        let endTime = captureClockNow
         isRecording = false
         isPaused = false
         elapsedTimer?.invalidate()
@@ -270,7 +292,7 @@ final class VideoRecorderEngine: NSObject, ObservableObject {
         writerState = nil
 
         do {
-            try await state.finish()
+            try await state.finish(at: endTime)
             let thumbnail = await Self.firstFrameThumbnail(of: outputURL)
             let result = RecordingResult(
                 fileURL: outputURL,
@@ -292,6 +314,7 @@ final class VideoRecorderEngine: NSObject, ObservableObject {
                 guard let self, self.isRecording else { return }
                 let running = self.activeStartDate.map { Date().timeIntervalSince($0) } ?? 0
                 self.elapsedSeconds = self.accumulatedActiveTime + running
+                self.writerState?.keepAlive(at: self.captureClockNow)
             }
         }
     }
@@ -372,7 +395,7 @@ extension VideoRecorderEngine: SCStreamDelegate {
 
 // MARK: - Thread-Safe AVAssetWriter Pipeline
 
-private final class WriterPipelineState: NSObject, SCStreamOutput, @unchecked Sendable {
+final class WriterPipelineState: NSObject, SCStreamOutput, @unchecked Sendable {
     private let lock = NSLock()
     private let assetWriter: AVAssetWriter
     private let videoInput: AVAssetWriterInput
@@ -384,12 +407,14 @@ private final class WriterPipelineState: NSObject, SCStreamOutput, @unchecked Se
 
     private var hasStartedSession = false
     private var sessionStartPTS: CMTime = .invalid
+    private var resumePTS: CMTime = .invalid
+    /// Newest frame seen. ScreenCaptureKit sends nothing while the screen is still, so it is repeated.
+    private var lastPixelBuffer: CVPixelBuffer?
+    private static let frameStep = CMTime(value: 1, timescale: 60)
     private var lastAppendedVideoPTS: CMTime = .invalid
     private var lastAppendedAudioPTS: CMTime = .invalid
     private var isFinishing = false
-    private var wantPaused = false
     private var shifter = TimestampShifter()
-    private var lastRawVideoPTS: CMTime = .invalid
 
     init(
         outputURL: URL,
@@ -451,17 +476,43 @@ private final class WriterPipelineState: NSObject, SCStreamOutput, @unchecked Se
         super.init()
     }
 
-    func setPaused(_ paused: Bool) {
+    func setPaused(_ paused: Bool, at time: CMTime) {
         lock.withLock {
-            wantPaused = paused
-            if paused, lastRawVideoPTS.isValid {
-                shifter.pause(at: lastRawVideoPTS)
+            guard !isFinishing, paused != shifter.isPaused else { return }
+            if paused {
+                if hasStartedSession, let lastPixelBuffer {
+                    appendFrame(lastPixelBuffer, at: shifter.adjustedPTS(for: time - Self.frameStep))
+                }
+                flushMixer()
                 audioMixer.clear()
+                shifter.pause(at: time)
+            } else {
+                shifter.resume(at: time)
+                resumePTS = time
+                if let lastPixelBuffer {
+                    appendFrame(lastPixelBuffer, at: shifter.adjustedPTS(for: time))
+                }
             }
         }
     }
 
+    /// Repeats the last frame while the screen is still. Runs slightly behind live
+    /// time so a real frame that is on its way is never skipped.
+    func keepAlive(at time: CMTime) {
+        lock.withLock {
+            guard hasStartedSession, !isFinishing, !shifter.isPaused, let lastPixelBuffer else { return }
+            let half = CMTime(value: 1, timescale: 2)
+            let pts = shifter.adjustedPTS(for: time - half)
+            guard pts - lastAppendedVideoPTS >= half else { return }
+            appendFrame(lastPixelBuffer, at: pts)
+        }
+    }
+
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        ingest(sampleBuffer, of: type)
+    }
+
+    func ingest(_ sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
         guard CMSampleBufferIsValid(sampleBuffer), CMSampleBufferDataIsReady(sampleBuffer) else { return }
 
         lock.lock()
@@ -470,95 +521,96 @@ private final class WriterPipelineState: NSObject, SCStreamOutput, @unchecked Se
         guard !isFinishing else { return }
         let rawPTS = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         guard rawPTS.isValid else { return }
+        // Anything captured during a pause but delivered after it is also skipped.
+        let isLive = !shifter.isPaused && (!resumePTS.isValid || rawPTS >= resumePTS)
+        let adjustedPTS = shifter.adjustedPTS(for: rawPTS)
 
         if type == .screen {
             // ScreenCaptureKit sends .idle / .started / .blank buffers without image data; skip them!
             guard let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
                   let statusRaw = attachments.first?[.status] as? Int,
                   let status = SCFrameStatus(rawValue: statusRaw),
-                  status == .complete else {
+                  status == .complete,
+                  let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
                 return
             }
-            guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
-                return
-            }
-
-            lastRawVideoPTS = rawPTS
-            if wantPaused {
-                if !shifter.isPaused {
-                    shifter.pause(at: rawPTS)
-                }
-                return
-            } else if shifter.isPaused {
-                shifter.resume(at: rawPTS)
-            }
-
-            let adjustedPTS = shifter.adjustedPTS(for: rawPTS)
-
-            if !hasStartedSession {
-                guard assetWriter.startWriting() else { return }
-                assetWriter.startSession(atSourceTime: adjustedPTS)
-                sessionStartPTS = adjustedPTS
-                hasStartedSession = true
-            }
-
-            guard assetWriter.status == .writing, videoInput.isReadyForMoreMediaData else { return }
-            if lastAppendedVideoPTS.isValid && adjustedPTS <= lastAppendedVideoPTS {
-                return
-            }
-            if pixelBufferAdaptor.append(pixelBuffer, withPresentationTime: adjustedPTS) {
-                lastAppendedVideoPTS = adjustedPTS
+            lastPixelBuffer = pixelBuffer
+            if isLive {
+                appendFrame(pixelBuffer, at: adjustedPTS)
             }
             return
         }
 
-        // Audio paths (only write after video session starts and while not paused)
-        guard hasStartedSession, !wantPaused, !shifter.isPaused,
-              assetWriter.status == .writing, let audioInput else {
-            return
-        }
+        // Audio is only written after the video session starts and while not paused.
+        guard isLive, hasStartedSession, adjustedPTS >= sessionStartPTS else { return }
 
-        let adjustedPTS = shifter.adjustedPTS(for: rawPTS)
-        guard adjustedPTS >= sessionStartPTS else { return }
-        if lastAppendedAudioPTS.isValid && adjustedPTS <= lastAppendedAudioPTS {
-            return
-        }
-
-        switch type {
-        case .microphone:
-            if captureSystemAudio {
-                audioMixer.pushMicrophoneBuffer(sampleBuffer)
-            } else if audioInput.isReadyForMoreMediaData,
-                      let normalized = audioMixer.normalizeMicrophoneOnly(sampleBuffer, adjustedPTS: adjustedPTS) {
-                if audioInput.append(normalized) {
-                    lastAppendedAudioPTS = adjustedPTS
-                }
+        if captureSystemAudio && captureMicrophone {
+            if type == .microphone {
+                audioMixer.pushMicrophone(sampleBuffer, adjustedPTS: adjustedPTS)
+            } else {
+                audioMixer.pushSystem(sampleBuffer, adjustedPTS: adjustedPTS)
             }
-
-        case .audio:
-            if audioInput.isReadyForMoreMediaData,
-               let mixed = audioMixer.mixWithSystemAudio(sampleBuffer, adjustedPTS: adjustedPTS, mixMicrophone: captureMicrophone) {
-                if audioInput.append(mixed) {
-                    lastAppendedAudioPTS = adjustedPTS
-                }
+            for item in audioMixer.drain(flush: false) {
+                appendAudio(audioMixer.makeStereoCMSampleBuffer(from: item.samples, pts: item.pts), at: item.pts)
             }
-
-        default:
-            break
+        } else {
+            appendAudio(audioMixer.normalize(sampleBuffer, adjustedPTS: adjustedPTS), at: adjustedPTS)
         }
     }
 
-    func finish() async throws {
-        let started: Bool = lock.withLock {
-            isFinishing = true
-            return hasStartedSession
+    // MARK: - Writing (call only while holding `lock`)
+
+    private func appendFrame(_ pixelBuffer: CVPixelBuffer, at pts: CMTime) {
+        if !hasStartedSession {
+            guard assetWriter.startWriting() else { return }
+            assetWriter.startSession(atSourceTime: pts)
+            sessionStartPTS = pts
+            hasStartedSession = true
+        }
+        guard assetWriter.status == .writing, videoInput.isReadyForMoreMediaData else { return }
+        if lastAppendedVideoPTS.isValid && pts <= lastAppendedVideoPTS { return }
+        if pixelBufferAdaptor.append(pixelBuffer, withPresentationTime: pts) {
+            lastAppendedVideoPTS = pts
+        }
+    }
+
+    private func appendAudio(_ buffer: CMSampleBuffer?, at pts: CMTime) {
+        guard let buffer, let audioInput, assetWriter.status == .writing, audioInput.isReadyForMoreMediaData else { return }
+        if lastAppendedAudioPTS.isValid && pts <= lastAppendedAudioPTS { return }
+        if audioInput.append(buffer) {
+            lastAppendedAudioPTS = pts
+        }
+    }
+
+    private func flushMixer() {
+        for item in audioMixer.drain(flush: true) {
+            appendAudio(audioMixer.makeStereoCMSampleBuffer(from: item.samples, pts: item.pts), at: item.pts)
+        }
+    }
+
+    func finish(at time: CMTime) async throws {
+        // Give the encoder a moment so the closing frame is not dropped.
+        for _ in 0..<20 {
+            let ready = lock.withLock { !hasStartedSession || videoInput.isReadyForMoreMediaData }
+            if ready { break }
+            try? await Task.sleep(for: .milliseconds(10))
         }
 
-        guard started else {
-            throw VideoRecorderError.noFramesCaptured
+        try lock.withLock {
+            isFinishing = true
+            guard hasStartedSession else { throw VideoRecorderError.noFramesCaptured }
+            guard assetWriter.status == .writing else {
+                throw assetWriter.error ?? VideoRecorderError.writerSetupFailed("The video file could not be written")
+            }
+            let end = shifter.adjustedPTS(for: shifter.pauseBeganPTS ?? time)
+            if !shifter.isPaused, let lastPixelBuffer {
+                appendFrame(lastPixelBuffer, at: end - Self.frameStep)
+            }
+            flushMixer()
+            assetWriter.endSession(atSourceTime: max(end, lastAppendedVideoPTS + Self.frameStep))
+            videoInput.markAsFinished()
+            audioInput?.markAsFinished()
         }
-        videoInput.markAsFinished()
-        audioInput?.markAsFinished()
         await assetWriter.finishWriting()
         if let error = assetWriter.error {
             throw error

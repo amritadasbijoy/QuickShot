@@ -169,6 +169,30 @@ final class EditorViewModel: ObservableObject {
     }
 }
 
+/// Converts between canvas points and base image pixels, including when the image is cropped.
+struct CanvasMapping {
+    let visibleRect: CGRect   // part of the base image on screen, in image pixels
+    let displaySize: CGSize
+
+    func imagePoint(from location: CGPoint) -> CGPoint {
+        CGPoint(
+            x: min(max(visibleRect.minX + location.x / max(displaySize.width, 1) * visibleRect.width, visibleRect.minX), visibleRect.maxX),
+            y: min(max(visibleRect.minY + location.y / max(displaySize.height, 1) * visibleRect.height, visibleRect.minY), visibleRect.maxY)
+        )
+    }
+
+    func viewRect(for rect: CGRect) -> CGRect {
+        let scaleX = displaySize.width / max(visibleRect.width, 1)
+        let scaleY = displaySize.height / max(visibleRect.height, 1)
+        return CGRect(
+            x: (rect.minX - visibleRect.minX) * scaleX,
+            y: (rect.minY - visibleRect.minY) * scaleY,
+            width: rect.width * scaleX,
+            height: rect.height * scaleY
+        )
+    }
+}
+
 struct AnnotationCanvasView: View {
     @ObservedObject var viewModel: EditorViewModel
 
@@ -204,9 +228,15 @@ struct AnnotationCanvasView: View {
             let displayW = imageW * fitScale
             let displayH = imageH * fitScale
 
-            // Interactive editing coordinates map directly onto the unframed base image
-            let baseW = CGFloat(viewModel.baseImage.width)
-            let baseH = CGFloat(viewModel.baseImage.height)
+            // Interactive editing coordinates map onto the visible (cropped) part of the base image
+            let mapping = CanvasMapping(
+                visibleRect: ImageCompositor.visibleRect(
+                    imageWidth: viewModel.baseImage.width,
+                    imageHeight: viewModel.baseImage.height,
+                    cropRect: viewModel.document.cropRect
+                ),
+                displaySize: CGSize(width: displayW, height: displayH)
+            )
             let isBackgroundActive = viewModel.document.background?.isEnabled == true
 
             ZStack {
@@ -220,17 +250,9 @@ struct AnnotationCanvasView: View {
 
                     // Selection handles & crop overlay (shown when editing directly on the base image)
                     if !isBackgroundActive {
-                        let scaleX = displayW / max(baseW, 1)
-                        let scaleY = displayH / max(baseH, 1)
-
                         if let selectedID = viewModel.selectedElementID,
                            let element = viewModel.document.elements.first(where: { $0.id == selectedID }) {
-                            let viewRect = CGRect(
-                                x: element.frame.minX * scaleX,
-                                y: element.frame.minY * scaleY,
-                                width: element.frame.width * scaleX,
-                                height: element.frame.height * scaleY
-                            )
+                            let viewRect = mapping.viewRect(for: element.frame)
                             Rectangle()
                                 .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 1.5, dash: [4, 3]))
                                 .frame(width: viewRect.width, height: viewRect.height)
@@ -246,12 +268,7 @@ struct AnnotationCanvasView: View {
                         }
 
                         if let crop = draftCropRect ?? (viewModel.activeTool == .crop ? viewModel.document.cropRect : nil) {
-                            let cropView = CGRect(
-                                x: crop.minX * scaleX,
-                                y: crop.minY * scaleY,
-                                width: crop.width * scaleX,
-                                height: crop.height * scaleY
-                            )
+                            let cropView = mapping.viewRect(for: crop)
                             Rectangle()
                                 .stroke(Color.yellow, style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
                                 .frame(width: cropView.width, height: cropView.height)
@@ -263,10 +280,7 @@ struct AnnotationCanvasView: View {
                 .contentShape(Rectangle())
                 .onTapGesture(count: 2) { location in
                     guard !isBackgroundActive else { return }
-                    let pixelPoint = CGPoint(
-                        x: min(max(location.x / max(displayW, 1) * baseW, 0), baseW),
-                        y: min(max(location.y / max(displayH, 1) * baseH, 0), baseH)
-                    )
+                    let pixelPoint = mapping.imagePoint(from: location)
                     if let hit = viewModel.document.elements.reversed().first(where: { $0.frame.insetBy(dx: -8, dy: -8).contains(pixelPoint) }),
                        case .text(let content, _, _) = hit.kind {
                         viewModel.selectedElementID = hit.id
@@ -278,18 +292,12 @@ struct AnnotationCanvasView: View {
                     DragGesture(minimumDistance: 0)
                         .onChanged { value in
                             guard !isBackgroundActive else { return }
-                            let pixelPoint = CGPoint(
-                                x: min(max(value.location.x / max(displayW, 1) * baseW, 0), baseW),
-                                y: min(max(value.location.y / max(displayH, 1) * baseH, 0), baseH)
-                            )
+                            let pixelPoint = mapping.imagePoint(from: value.location)
                             handleDragChanged(at: pixelPoint)
                         }
                         .onEnded { value in
                             guard !isBackgroundActive else { return }
-                            let pixelPoint = CGPoint(
-                                x: min(max(value.location.x / max(displayW, 1) * baseW, 0), baseW),
-                                y: min(max(value.location.y / max(displayH, 1) * baseH, 0), baseH)
-                            )
+                            let pixelPoint = mapping.imagePoint(from: value.location)
                             handleDragEnded(at: pixelPoint)
                         }
                 )

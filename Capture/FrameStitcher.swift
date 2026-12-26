@@ -28,12 +28,18 @@ final class FrameStitcher {
     private(set) var stickyFooterHeight: Int = 0
     private var hasDetectedStickyBands = false
 
-    /// Ordered vertical body slices appended after `initialFrame` (excluding sticky header/footer).
-    private var appendedSlices: [CGImage] = []
+    /// Bottom part of each stitched frame. It runs down to the frame's bottom edge because the
+    /// sticky footer estimate can still shrink after the strip was stored.
+    private struct Strip {
+        let image: CGImage
+        let topRow: Int
+        let addedRows: Int
+    }
+    private var strips: [Strip] = []
 
     var currentEstimatedHeight: Int {
         guard let initial = initialFrame else { return 0 }
-        let added = appendedSlices.reduce(0) { $0 + $1.height }
+        let added = strips.reduce(0) { $0 + $1.addedRows }
         return initial.height + added
     }
 
@@ -47,7 +53,7 @@ final class FrameStitcher {
             return .lowConfidence
         }
 
-        guard let prev = lastFrame else {
+        guard lastFrame != nil else {
             width = frame.width
             frameHeight = frame.height
             colorSpace = frame.colorSpace ?? CGColorSpaceCreateDeviceRGB()
@@ -65,8 +71,8 @@ final class FrameStitcher {
             return .maxHeightReached
         }
 
-        // 1. Check frame-to-frame similarity (tolerant of blinking cursors / small animated ads)
-        let unchangedRowFraction = Self.fractionOfSimilarRows(
+        // 1. Check frame-to-frame similarity
+        let similarRows = Self.fractionOfSimilarRows(
             lumaA: previousLuma,
             lumaB: luma,
             width: width,
@@ -75,104 +81,91 @@ final class FrameStitcher {
             rowEnd: frameHeight,
             rowMADThreshold: 3.5
         )
-        if unchangedRowFraction >= 0.94 {
+        if similarRows >= 1.0 {
             return .unchanged
         }
 
-        // 2. Detect sticky header & footer bands on moving frames
-        let detectedHeader = Self.detectUnchangedTopBand(
-            lumaA: previousLuma,
-            lumaB: luma,
-            width: width,
-            height: frameHeight,
-            maxBandHeight: Int(Double(frameHeight) * 0.35)
+        // 2. Estimate sticky header & footer bands (kept only if this frame is stitched)
+        let maxBand = Int(Double(frameHeight) * 0.35)
+        var header = Self.detectUnchangedTopBand(
+            lumaA: previousLuma, lumaB: luma, width: width, height: frameHeight, maxBandHeight: maxBand
         )
-        let detectedFooter = Self.detectUnchangedBottomBand(
-            lumaA: previousLuma,
-            lumaB: luma,
-            width: width,
-            height: frameHeight,
-            maxBandHeight: Int(Double(frameHeight) * 0.35)
+        var footer = Self.detectUnchangedBottomBand(
+            lumaA: previousLuma, lumaB: luma, width: width, height: frameHeight, maxBandHeight: maxBand
         )
-
-        if !hasDetectedStickyBands {
-            stickyHeaderHeight = detectedHeader
-            stickyFooterHeight = detectedFooter
-            hasDetectedStickyBands = true
-        } else {
+        if hasDetectedStickyBands {
             // Keep the conservative intersection of unchanging bands
-            stickyHeaderHeight = min(stickyHeaderHeight, detectedHeader)
-            stickyFooterHeight = min(stickyFooterHeight, detectedFooter)
+            header = min(header, stickyHeaderHeight)
+            footer = min(footer, stickyFooterHeight)
         }
 
-        let bodyTop = stickyHeaderHeight
-        let bodyBottom = frameHeight - stickyFooterHeight
-        let bodyHeight = bodyBottom - bodyTop
-        guard bodyHeight >= 40 else {
+        let bodyTop = header
+        let bodyBottom = frameHeight - footer
+        guard bodyBottom - bodyTop >= 40 else {
             return .lowConfidence
         }
 
-        // Re-check similarity strictly within the scrollable body band
-        let bodyUnchangedFraction = Self.fractionOfSimilarRows(
-            lumaA: previousLuma,
-            lumaB: luma,
-            width: width,
-            height: frameHeight,
-            rowStart: bodyTop,
-            rowEnd: bodyBottom,
-            rowMADThreshold: 3.5
-        )
-        if bodyUnchangedFraction >= 0.94 {
-            return .unchanged
-        }
-
-        // 3. Match vertical scroll shift `deltaY` (content moved UP by `deltaY` pixels)
-        let match = Self.findVerticalScrollOffset(
+        // 3. Match vertical scroll shift (content moved UP by `shift` pixels)
+        guard let shift = Self.findVerticalScrollOffset(
             previousLuma: previousLuma,
             currentLuma: luma,
             width: width,
             bodyTop: bodyTop,
             bodyBottom: bodyBottom
-        )
-
-        guard let bestShift = match.bestShift, match.confidence >= 0.975, match.isDistinctive, bestShift >= 4 else {
-            return .lowConfidence
+        ) else {
+            return similarRows >= 0.985 ? .unchanged : .lowConfidence
         }
-
-        let remainingCapacity = max(0, maxOutputHeight - currentEstimatedHeight)
-        let sliceHeight = min(bestShift, remainingCapacity)
-        guard sliceHeight > 0 else {
+        // Tiny moves wait for the next frame; a blinking cursor also matches best at 0.
+        guard shift >= 4 else {
+            return .unchanged
+        }
+        guard currentEstimatedHeight + shift <= maxOutputHeight else {
             return .maxHeightReached
         }
 
-        // Crop ONLY the newly revealed strip right above the sticky footer in `frame`
-        let sliceRect = CGRect(
-            x: 0,
-            y: bodyBottom - sliceHeight,
-            width: width,
-            height: sliceHeight
-        )
-        guard let slice = frame.cropping(to: sliceRect) else {
+        let topRow = bodyBottom - shift
+        guard let image = copyRows(of: frame, from: topRow) else {
             return .lowConfidence
         }
 
-        _ = prev // keep reference clarity
-        appendedSlices.append(slice)
+        stickyHeaderHeight = header
+        stickyFooterHeight = footer
+        hasDetectedStickyBands = true
+        strips.append(Strip(image: image, topRow: topRow, addedRows: shift))
         lastFrame = frame
         previousLuma = luma
 
-        return .stitched(addedPixels: sliceHeight, totalHeight: currentEstimatedHeight)
+        return .stitched(addedPixels: shift, totalHeight: currentEstimatedHeight)
+    }
+
+    /// Copies the rows from `topRow` to the bottom, so the full frame is not kept in memory.
+    private func copyRows(of frame: CGImage, from topRow: Int) -> CGImage? {
+        let height = frameHeight - topRow
+        guard let part = frame.cropping(to: CGRect(x: 0, y: topRow, width: width, height: height)),
+              let ctx = CGContext(
+                data: nil,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              ) else {
+            return nil
+        }
+        ctx.draw(part, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return ctx.makeImage()
     }
 
     /// Builds the final stitched image with sticky header once at top and sticky footer once at bottom.
     func finalizeImage() -> CGImage? {
         guard let initial = initialFrame else { return nil }
-        if appendedSlices.isEmpty {
+        if strips.isEmpty {
             return initial
         }
 
         let initialTopHeight = frameHeight - stickyFooterHeight
-        let appendedHeight = appendedSlices.reduce(0) { $0 + $1.height }
+        let appendedHeight = strips.reduce(0) { $0 + $1.addedRows }
         let totalHeight = initialTopHeight + appendedHeight + stickyFooterHeight
 
         guard let ctx = CGContext(
@@ -199,8 +192,12 @@ final class FrameStitcher {
         }
 
         // 2. Newly revealed scrollable slices in order
-        for slice in appendedSlices {
-            let h = slice.height
+        for strip in strips {
+            let h = strip.addedRows
+            let firstRow = initialTopHeight - h - strip.topRow
+            guard let slice = strip.image.cropping(to: CGRect(x: 0, y: firstRow, width: width, height: h)) else {
+                return nil
+            }
             let cgY = totalHeight - cursorFromTop - h
             ctx.draw(slice, in: CGRect(x: 0, y: cgY, width: width, height: h))
             cursorFromTop += h
@@ -323,74 +320,84 @@ final class FrameStitcher {
         return band
     }
 
-    /// Searches for vertical scroll shift `deltaY` where rows `[bodyBottom - templateH ..< bodyBottom]`
-    /// in `previousLuma` match rows `[bodyBottom - templateH - deltaY ..< bodyBottom - deltaY]` in `currentLuma`.
+    private static let signatureBins = 32
+    /// Limits how much one changing area (video, ad) can influence the match.
+    private static let maxBinDifference: Float = 30
+
+    /// Finds how far the body scrolled by comparing the WHOLE overlap of both frames.
+    ///
+    /// Each row is reduced to a few averaged bins. A shift is trusted only when the overlap has
+    /// enough visible structure and no other shift explains it about as well, so blank or
+    /// repeating content returns nil instead of a guess. 0 means the body did not move.
     private static func findVerticalScrollOffset(
         previousLuma: [Float],
         currentLuma: [Float],
         width: Int,
         bodyTop: Int,
         bodyBottom: Int
-    ) -> (bestShift: Int?, confidence: Double, isDistinctive: Bool) {
+    ) -> Int? {
         let bodyHeight = bodyBottom - bodyTop
-        let templateHeight = min(48, max(20, bodyHeight / 5))
-        let templateStartInPrev = bodyBottom - templateHeight
-        let maxShift = bodyHeight - templateHeight
+        let bins = min(signatureBins, width)
+        let previous = rowSignatures(luma: previousLuma, width: width, rows: bodyTop..<bodyBottom, bins: bins)
+        let current = rowSignatures(luma: currentLuma, width: width, rows: bodyTop..<bodyBottom, bins: bins)
 
-        guard maxShift >= 4 else { return (nil, 0, false) }
-
-        let count = templateHeight * width
-        var diff = [Float](repeating: 0, count: count)
-        var absDiff = [Float](repeating: 0, count: count)
-
-        var bestShift: Int?
-        var bestMAD: Float = .greatestFiniteMagnitude
-        var sampleMADs: [Float] = []
-
-        func evaluate(shift: Int) -> Float {
-            let prevStart = templateStartInPrev * width
-            let currStart = (templateStartInPrev - shift) * width
+        var scratch = [Float](repeating: 0, count: bodyHeight * bins)
+        func difference(_ a: [Float], _ rowA: Int, _ b: [Float], _ rowB: Int, rows: Int) -> Float {
+            let count = vDSP_Length(rows * bins)
+            var low: Float = 0
+            var high = maxBinDifference
             var sum: Float = 0
-            previousLuma.withUnsafeBufferPointer { ptrA in
-                currentLuma.withUnsafeBufferPointer { ptrB in
-                    vDSP_vsub(
-                        ptrB.baseAddress! + currStart, 1,
-                        ptrA.baseAddress! + prevStart, 1,
-                        &diff, 1,
-                        vDSP_Length(count)
-                    )
-                    vDSP_vabs(diff, 1, &absDiff, 1, vDSP_Length(count))
-                    vDSP_sve(absDiff, 1, &sum, vDSP_Length(count))
+            a.withUnsafeBufferPointer { ptrA in
+                b.withUnsafeBufferPointer { ptrB in
+                    vDSP_vsub(ptrB.baseAddress! + rowB * bins, 1, ptrA.baseAddress! + rowA * bins, 1, &scratch, 1, count)
                 }
             }
-            return sum / Float(count)
+            vDSP_vabs(scratch, 1, &scratch, 1, count)
+            vDSP_vclip(scratch, 1, &low, &high, &scratch, 1, count)
+            vDSP_sve(scratch, 1, &sum, count)
+            return sum / Float(bins)
         }
 
-        for shift in stride(from: 4, through: maxShift, by: 2) {
-            let mad = evaluate(shift: shift)
-            sampleMADs.append(mad)
-            if mad < bestMAD {
-                bestMAD = mad
-                bestShift = shift
+        // Running totals of row-to-row change = how much visible structure a range of rows has.
+        func structureTotals(_ signature: [Float]) -> [Float] {
+            var totals = [Float](repeating: 0, count: bodyHeight)
+            for row in 1..<bodyHeight {
+                totals[row] = totals[row - 1] + difference(signature, row, signature, row - 1, rows: 1)
             }
+            return totals
+        }
+        let previousTotals = structureTotals(previous)
+        let currentTotals = structureTotals(current)
+        let requiredStructure = max(40, previousTotals[bodyHeight - 1] * 0.05)
+
+        let minOverlap = max(20, bodyHeight / 10)
+        var scores = [Float](repeating: 0, count: bodyHeight - minOverlap + 1)
+        for shift in scores.indices {
+            let overlap = bodyHeight - shift
+            let structure = (previousTotals[bodyHeight - 1] - previousTotals[shift] + currentTotals[overlap - 1]) / 2
+            guard structure >= requiredStructure else { continue }
+            scores[shift] = structure - 3 * difference(previous, shift, current, 0, rows: overlap)
         }
 
-        if let coarse = bestShift {
-            let lo = max(4, coarse - 2)
-            let hi = min(maxShift, coarse + 2)
-            for shift in lo...hi {
-                let mad = evaluate(shift: shift)
-                if mad < bestMAD {
-                    bestMAD = mad
-                    bestShift = shift
+        guard let best = scores.indices.max(by: { scores[$0] < scores[$1] }), scores[best] > 0 else {
+            return nil
+        }
+        let hasRival = scores.indices.contains { abs($0 - best) > 2 && scores[$0] >= scores[best] * 0.7 }
+        return hasRival ? nil : best
+    }
+
+    /// Averages every row into `bins` values.
+    private static func rowSignatures(luma: [Float], width: Int, rows: Range<Int>, bins: Int) -> [Float] {
+        var signature = [Float](repeating: 0, count: rows.count * bins)
+        luma.withUnsafeBufferPointer { ptr in
+            for (index, row) in rows.enumerated() {
+                for bin in 0..<bins {
+                    let start = bin * width / bins
+                    let end = (bin + 1) * width / bins
+                    vDSP_meanv(ptr.baseAddress! + row * width + start, 1, &signature[index * bins + bin], vDSP_Length(end - start))
                 }
             }
         }
-
-        let sortedMADs = sampleMADs.sorted()
-        let medianMAD = sortedMADs.isEmpty ? 0 : sortedMADs[sortedMADs.count / 2]
-        let isDistinctive = bestMAD <= 2.5 || (medianMAD > 0 && bestMAD <= medianMAD * 0.45)
-        let confidence = max(0.0, 1.0 - Double(bestMAD) / 255.0)
-        return (bestShift, confidence, isDistinctive)
+        return signature
     }
 }
