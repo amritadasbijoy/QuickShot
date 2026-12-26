@@ -251,7 +251,7 @@ final class StillCaptureEngine {
 
     // MARK: - PNG Export & Clipboard Helpers (preserving source color profile)
 
-    static func encodePNG(image: CGImage) throws -> Data {
+    nonisolated static func encodePNG(image: CGImage) throws -> Data {
         let data = NSMutableData()
         guard let destination = CGImageDestinationCreateWithData(
             data,

@@ -11,6 +11,9 @@ final class CaptureCoordinator {
 
     let quickAccessManager = QuickAccessManager()
     let pinnedManager = PinnedWindowManager()
+    let editorController = EditorWindowController()
+
+    var onOpenEditorRequested: ((CaptureItem, CGImage) -> Void)?
 
     private let stillEngine = StillCaptureEngine()
     private let overlayController = SelectionOverlayController()
@@ -38,6 +41,10 @@ final class CaptureCoordinator {
 
         quickAccessManager.onOCRRequested = { [weak self] result in
             self?.runOCR(on: result.image)
+        }
+
+        quickAccessManager.onAnnotateRequested = { [weak self] item, result in
+            self?.onOpenEditorRequested?(item, result.image)
         }
 
         quickAccessManager.onDeleteHistoryItem = { [weak self] itemID in
@@ -117,6 +124,10 @@ final class CaptureCoordinator {
     }
 
     func openHistoryItem(_ item: CaptureItem) {
+        if item.kind == .image, let image = history.loadCGImage(for: item) {
+            onOpenEditorRequested?(item, image)
+            return
+        }
         let url = history.fileURL(for: item)
         NSWorkspace.shared.open(url)
     }

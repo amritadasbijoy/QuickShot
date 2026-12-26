@@ -20,6 +20,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        coordinator.onOpenEditorRequested = { [weak self] item, image in
+            guard let self else { return }
+            self.coordinator.editorController.openEditor(
+                item: item,
+                baseImage: image,
+                history: self.coordinator.history,
+                onOCR: { [weak self] rendered in
+                    self?.coordinator.runOCR(on: rendered)
+                },
+                onRegisterWindow: { [weak self] window in
+                    self?.registerRegularWindow(window)
+                },
+                windowDelegate: self
+            )
+        }
         setupMenuBar()
         coordinator.start()
     }
@@ -161,6 +176,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         guard let window = notification.object as? NSWindow else { return }
+        coordinator.editorController.handleWindowClosed(window)
         openRegularWindows.remove(ObjectIdentifier(window))
         if openRegularWindows.isEmpty {
             NSApp.setActivationPolicy(.accessory)
