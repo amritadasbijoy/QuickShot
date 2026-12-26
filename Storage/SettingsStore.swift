@@ -8,6 +8,7 @@ enum CaptureAction: String, CaseIterable, Codable, Identifiable, Sendable {
     case windowCapture
     case fullscreenCapture
     case previousAreaCapture
+    case ocrCapture
 
     var id: String { rawValue }
 
@@ -17,6 +18,7 @@ enum CaptureAction: String, CaseIterable, Codable, Identifiable, Sendable {
         case .windowCapture: return "Capture Window"
         case .fullscreenCapture: return "Capture Fullscreen"
         case .previousAreaCapture: return "Capture Previous Area"
+        case .ocrCapture: return "Capture Text (OCR)"
         }
     }
 
@@ -26,6 +28,7 @@ enum CaptureAction: String, CaseIterable, Codable, Identifiable, Sendable {
         case .windowCapture: return 2
         case .fullscreenCapture: return 3
         case .previousAreaCapture: return 4
+        case .ocrCapture: return 5
         }
     }
 }
@@ -48,6 +51,8 @@ struct HotkeyShortcut: Codable, Equatable, Sendable {
             return HotkeyShortcut(keyCode: UInt32(kVK_ANSI_3), modifiers: ctrlShift)
         case .previousAreaCapture:
             return HotkeyShortcut(keyCode: UInt32(kVK_ANSI_6), modifiers: ctrlShift)
+        case .ocrCapture:
+            return HotkeyShortcut(keyCode: UInt32(kVK_ANSI_O), modifiers: ctrlShift)
         }
     }
 
@@ -138,6 +143,9 @@ final class SettingsStore: ObservableObject {
         static let autoDismissSeconds = "quickshot.autoDismissSeconds"
         static let includeWindowShadow = "quickshot.includeWindowShadow"
         static let previousArea = "quickshot.previousArea"
+        static let ocrUsesLanguageCorrection = "quickshot.ocrUsesLanguageCorrection"
+        static let historyMaxSizeMB = "quickshot.historyMaxSizeMB"
+        static let historyMaxAgeDays = "quickshot.historyMaxAgeDays"
     }
 
     @Published var hotkeys: [CaptureAction: HotkeyShortcut] {
@@ -158,6 +166,19 @@ final class SettingsStore: ObservableObject {
 
     @Published var previousArea: PreviousAreaSelection? {
         didSet { savePreviousArea() }
+    }
+
+    /// Off by default so code snippets are not altered by language correction.
+    @Published var ocrUsesLanguageCorrection: Bool {
+        didSet { defaults.set(ocrUsesLanguageCorrection, forKey: Keys.ocrUsesLanguageCorrection) }
+    }
+
+    @Published var historyMaxSizeMB: Double {
+        didSet { defaults.set(historyMaxSizeMB, forKey: Keys.historyMaxSizeMB) }
+    }
+
+    @Published var historyMaxAgeDays: Int {
+        didSet { defaults.set(historyMaxAgeDays, forKey: Keys.historyMaxAgeDays) }
     }
 
     init(defaults: UserDefaults = .standard) {
@@ -200,6 +221,18 @@ final class SettingsStore: ObservableObject {
         } else {
             self.previousArea = nil
         }
+
+        if defaults.object(forKey: Keys.ocrUsesLanguageCorrection) != nil {
+            self.ocrUsesLanguageCorrection = defaults.bool(forKey: Keys.ocrUsesLanguageCorrection)
+        } else {
+            self.ocrUsesLanguageCorrection = false
+        }
+
+        let storedMaxSize = defaults.double(forKey: Keys.historyMaxSizeMB)
+        self.historyMaxSizeMB = storedMaxSize > 0 ? storedMaxSize : 500.0
+
+        let storedMaxAge = defaults.integer(forKey: Keys.historyMaxAgeDays)
+        self.historyMaxAgeDays = storedMaxAge > 0 ? storedMaxAge : 30
     }
 
     func shortcut(for action: CaptureAction) -> HotkeyShortcut {

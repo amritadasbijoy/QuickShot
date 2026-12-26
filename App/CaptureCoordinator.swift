@@ -6,25 +6,42 @@ final class CaptureCoordinator {
     let settings: SettingsStore
     let permissions: PermissionManager
     let hotkeys: HotkeyManager
+    let history: HistoryStore
+    let ocrService: any OCRService
+
+    let quickAccessManager = QuickAccessManager()
+    let pinnedManager = PinnedWindowManager()
 
     private let stillEngine = StillCaptureEngine()
     private let overlayController = SelectionOverlayController()
-    private let quickAccessManager = QuickAccessManager()
-    private let pinnedManager = PinnedWindowManager()
+    private let toastHUD = ToastHUDController()
 
     private var isCapturing = false
+    private var pendingOCRSelection = false
 
     init(
         settings: SettingsStore = .shared,
         permissions: PermissionManager = .shared,
-        hotkeys: HotkeyManager = HotkeyManager()
+        hotkeys: HotkeyManager = HotkeyManager(),
+        history: HistoryStore = .shared,
+        ocrService: any OCRService = VisionOCRService()
     ) {
         self.settings = settings
         self.permissions = permissions
         self.hotkeys = hotkeys
+        self.history = history
+        self.ocrService = ocrService
 
         quickAccessManager.onPinRequested = { [weak self] result in
             self?.pinnedManager.pin(result: result)
+        }
+
+        quickAccessManager.onOCRRequested = { [weak self] result in
+            self?.runOCR(on: result.image)
+        }
+
+        quickAccessManager.onDeleteHistoryItem = { [weak self] itemID in
+            self?.history.delete(itemID: itemID)
         }
 
         hotkeys.onTrigger = { [weak self] action in
@@ -34,6 +51,7 @@ final class CaptureCoordinator {
 
     func start() {
         SettingsStore.cleanupTempDragFiles()
+        history.enforceLimits(maxSizeMB: settings.historyMaxSizeMB, maxAgeDays: settings.historyMaxAgeDays)
         permissions.requestScreenRecordingOnFirstLaunchIfNeeded()
         hotkeys.registerAll(from: settings)
     }
@@ -48,14 +66,59 @@ final class CaptureCoordinator {
 
         switch action {
         case .areaCapture:
+            pendingOCRSelection = false
             startInteractiveCapture(initialMode: .area)
         case .windowCapture:
+            pendingOCRSelection = false
             startInteractiveCapture(initialMode: .window)
         case .fullscreenCapture:
             captureFullscreen()
         case .previousAreaCapture:
             capturePreviousArea()
+        case .ocrCapture:
+            pendingOCRSelection = true
+            startInteractiveCapture(initialMode: .area)
         }
+    }
+
+    func runOCR(on image: CGImage) {
+        let usesLanguageCorrection = settings.ocrUsesLanguageCorrection
+        let service = ocrService
+        Task { @MainActor in
+            do {
+                let text = try await service.recognizeText(
+                    in: image,
+                    usesLanguageCorrection: usesLanguageCorrection
+                )
+                let pasteboard = NSPasteboard.general
+                pasteboard.clearContents()
+                pasteboard.setString(text, forType: .string)
+                let preview = text.replacingOccurrences(of: "\n", with: " ").prefix(42)
+                self.toastHUD.show(message: "Copied text: \(preview)")
+            } catch let error as OCRError {
+                self.toastHUD.show(message: error.localizedDescription)
+            } catch {
+                self.toastHUD.show(message: "OCR failed: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    func copyHistoryItem(_ item: CaptureItem) {
+        if item.kind == .image, let image = history.loadCGImage(for: item) {
+            StillCaptureEngine.copyToClipboard(image: image, scale: item.scale)
+            toastHUD.show(message: "Copied image to clipboard")
+        } else {
+            let url = history.fileURL(for: item)
+            let pasteboard = NSPasteboard.general
+            pasteboard.clearContents()
+            pasteboard.writeObjects([url as NSURL])
+            toastHUD.show(message: "Copied file to clipboard")
+        }
+    }
+
+    func openHistoryItem(_ item: CaptureItem) {
+        let url = history.fileURL(for: item)
+        NSWorkspace.shared.open(url)
     }
 
     private func startInteractiveCapture(initialMode: OverlaySelectionMode) {
@@ -69,12 +132,16 @@ final class CaptureCoordinator {
                 }
             } catch {
                 self.isCapturing = false
+                self.pendingOCRSelection = false
                 self.handleCaptureError(error)
             }
         }
     }
 
     private func handleOverlaySelection(_ selection: OverlaySelectionResult) {
+        let isOCR = pendingOCRSelection
+        pendingOCRSelection = false
+
         switch selection {
         case .cancelled:
             isCapturing = false
@@ -83,11 +150,15 @@ final class CaptureCoordinator {
             defer { isCapturing = false }
             do {
                 let result = try stillEngine.crop(pixelRect: pixelRect, from: snapshot)
-                settings.previousArea = PreviousAreaSelection(
-                    displayID: snapshot.display.displayID,
-                    pixelRect: pixelRect
-                )
-                presentCaptureResult(result)
+                if isOCR {
+                    runOCR(on: result.image)
+                } else {
+                    settings.previousArea = PreviousAreaSelection(
+                        displayID: snapshot.display.displayID,
+                        pixelRect: pixelRect
+                    )
+                    presentCaptureResult(result)
+                }
             } catch {
                 handleCaptureError(error)
             }
@@ -101,7 +172,11 @@ final class CaptureCoordinator {
                         on: display,
                         includeShadow: self.settings.includeWindowShadow
                     )
-                    self.presentCaptureResult(result)
+                    if isOCR {
+                        self.runOCR(on: result.image)
+                    } else {
+                        self.presentCaptureResult(result)
+                    }
                 } catch {
                     self.handleCaptureError(error)
                 }
@@ -143,8 +218,17 @@ final class CaptureCoordinator {
         }
     }
 
-    private func presentCaptureResult(_ result: CapturedImageResult) {
-        quickAccessManager.present(result: result, settings: settings)
+    func presentCaptureResult(_ result: CapturedImageResult) {
+        let historyItem = try? history.saveImageCapture(
+            result,
+            maxSizeMB: settings.historyMaxSizeMB,
+            maxAgeDays: settings.historyMaxAgeDays
+        )
+        quickAccessManager.present(result: result, historyItem: historyItem, settings: settings)
+    }
+
+    func showToast(_ message: String) {
+        toastHUD.show(message: message)
     }
 
     private func handleCaptureError(_ error: Error) {
@@ -166,5 +250,66 @@ final class CaptureCoordinator {
         alert.addButton(withTitle: "OK")
         NSApp.activate(ignoringOtherApps: true)
         alert.runModal()
+    }
+}
+
+/// Short non-activating toast HUD for OCR & clipboard feedback.
+@MainActor
+final class ToastHUDController {
+    private var panel: NSPanel?
+    private var dismissTimer: Timer?
+
+    func show(message: String, duration: TimeInterval = 2.4) {
+        dismissTimer?.invalidate()
+        panel?.orderOut(nil)
+
+        let label = NSTextField(labelWithString: message)
+        label.font = NSFont.systemFont(ofSize: 13, weight: .medium)
+        label.textColor = .white
+        label.lineBreakMode = .byTruncatingTail
+        label.sizeToFit()
+
+        let width = min(max(label.frame.width + 32, 180), 420)
+        let height: CGFloat = 38
+        label.frame = NSRect(x: 16, y: (height - label.frame.height) / 2, width: width - 32, height: label.frame.height)
+
+        let screen = NSScreen.main ?? NSScreen.screens.first
+        let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let frame = NSRect(
+            x: visible.midX - width / 2,
+            y: visible.minY + 48,
+            width: width,
+            height: height
+        )
+
+        let hud = NSPanel(
+            contentRect: frame,
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        hud.level = .floating
+        hud.isOpaque = false
+        hud.backgroundColor = .clear
+        hud.hasShadow = true
+        hud.ignoresMouseEvents = true
+        hud.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+
+        let container = NSView(frame: NSRect(origin: .zero, size: frame.size))
+        container.wantsLayer = true
+        container.layer?.cornerRadius = height / 2
+        container.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.82).cgColor
+        container.addSubview(label)
+        hud.contentView = container
+
+        panel = hud
+        hud.orderFrontRegardless()
+
+        dismissTimer = Timer.scheduledTimer(withTimeInterval: duration, repeats: false) { [weak self] _ in
+            Task { @MainActor in
+                self?.panel?.orderOut(nil)
+                self?.panel = nil
+            }
+        }
     }
 }

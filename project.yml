@@ -23,6 +23,7 @@ targets:
     sources:
       - path: App
       - path: Capture
+      - path: OCR
       - path: Overlay
       - path: Storage
     info:
@@ -54,6 +55,7 @@ targets:
       - sdk: AppKit.framework
       - sdk: SwiftUI.framework
       - sdk: UniformTypeIdentifiers.framework
+      - sdk: Vision.framework
 
   QuickShotTests:
     type: bundle.unit-test

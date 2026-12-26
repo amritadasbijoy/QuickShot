@@ -7,13 +7,16 @@ import UniformTypeIdentifiers
 @MainActor
 final class QuickAccessManager {
     private var cards: [QuickAccessCardPanel] = []
-    private let cardSize = NSSize(width: 280, height: 196)
+    private let cardSize = NSSize(width: 312, height: 200)
     private let cardSpacing: CGFloat = 12
     private let edgeMargin: CGFloat = 18
 
     var onPinRequested: ((CapturedImageResult) -> Void)?
+    var onOCRRequested: ((CapturedImageResult) -> Void)?
+    var onAnnotateRequested: ((CaptureItem, CapturedImageResult) -> Void)?
+    var onDeleteHistoryItem: ((UUID) -> Void)?
 
-    func present(result: CapturedImageResult, settings: SettingsStore) {
+    func present(result: CapturedImageResult, historyItem: CaptureItem? = nil, settings: SettingsStore) {
         let tempDragURL = try? StillCaptureEngine.writeTempDragPNG(for: result)
 
         let panel = QuickAccessCardPanel(
@@ -31,7 +34,21 @@ final class QuickAccessManager {
                 self?.onPinRequested?(result)
                 self?.dismiss(panel: panel, deleteTempFile: false)
             },
+            onOCR: { [weak self] in
+                self?.onOCRRequested?(result)
+            },
+            onAnnotate: onAnnotateRequested.map { handler in
+                { [weak self] panel in
+                    if let historyItem {
+                        handler(historyItem, result)
+                    }
+                    self?.dismiss(panel: panel, deleteTempFile: false)
+                }
+            },
             onDelete: { [weak self] panel in
+                if let historyItem {
+                    self?.onDeleteHistoryItem?(historyItem.id)
+                }
                 self?.dismiss(panel: panel, deleteTempFile: true)
             },
             onDismiss: { [weak self] panel in
@@ -120,6 +137,8 @@ private final class QuickAccessCardPanel: NSPanel {
         onCopy: @escaping () -> Void,
         onSave: @escaping (QuickAccessCardPanel) -> Void,
         onPin: @escaping (QuickAccessCardPanel) -> Void,
+        onOCR: @escaping () -> Void,
+        onAnnotate: ((QuickAccessCardPanel) -> Void)?,
         onDelete: @escaping (QuickAccessCardPanel) -> Void,
         onDismiss: @escaping (QuickAccessCardPanel) -> Void
     ) {
@@ -156,6 +175,13 @@ private final class QuickAccessCardPanel: NSPanel {
             onPin: { [weak self] in
                 guard let self else { return }
                 onPin(self)
+            },
+            onOCR: onOCR,
+            onAnnotate: onAnnotate.map { handler in
+                { [weak self] in
+                    guard let self else { return }
+                    handler(self)
+                }
             },
             onDelete: { [weak self] in
                 guard let self else { return }
@@ -220,6 +246,8 @@ private final class QuickAccessCardView: NSView {
     private let onCopy: () -> Void
     private let onSave: () -> Void
     private let onPin: () -> Void
+    private let onOCR: () -> Void
+    private let onAnnotate: (() -> Void)?
     private let onDelete: () -> Void
     private let onClose: () -> Void
 
@@ -231,6 +259,8 @@ private final class QuickAccessCardView: NSView {
         onCopy: @escaping () -> Void,
         onSave: @escaping () -> Void,
         onPin: @escaping () -> Void,
+        onOCR: @escaping () -> Void,
+        onAnnotate: (() -> Void)?,
         onDelete: @escaping () -> Void,
         onClose: @escaping () -> Void
     ) {
@@ -238,6 +268,8 @@ private final class QuickAccessCardView: NSView {
         self.onCopy = onCopy
         self.onSave = onSave
         self.onPin = onPin
+        self.onOCR = onOCR
+        self.onAnnotate = onAnnotate
         self.onDelete = onDelete
         self.onClose = onClose
         super.init(frame: frame)
@@ -305,17 +337,28 @@ private final class QuickAccessCardView: NSView {
         copyFeedbackLabel.isHidden = true
         addSubview(copyFeedbackLabel)
 
-        // Action bar (Milestone 1 actions ONLY: Copy, Save, Pin, Delete)
-        let stack = NSStackView(views: [
+        // Action bar (only includes actions whose milestone is built)
+        var actionButtons: [NSButton] = [
             makeActionButton(title: "Copy", symbol: "doc.on.doc", action: #selector(handleCopy)),
             makeActionButton(title: "Save", symbol: "square.and.arrow.down", action: #selector(handleSave)),
             makeActionButton(title: "Pin", symbol: "pin", action: #selector(handlePin)),
-            makeActionButton(title: "Delete", symbol: "trash", action: #selector(handleDelete), tint: .systemRed)
-        ])
+            makeActionButton(title: "OCR", symbol: "text.viewfinder", action: #selector(handleOCR))
+        ]
+        if onAnnotate != nil {
+            actionButtons.insert(
+                makeActionButton(title: "Edit", symbol: "pencil.tip.crop.circle", action: #selector(handleAnnotate)),
+                at: 2
+            )
+        }
+        actionButtons.append(
+            makeActionButton(title: "", symbol: "trash", action: #selector(handleDelete), tint: .systemRed)
+        )
+
+        let stack = NSStackView(views: actionButtons)
         stack.orientation = .horizontal
-        stack.distribution = .fillEqually
-        stack.spacing = 6
-        stack.frame = NSRect(x: 10, y: 8, width: bounds.width - 20, height: 28)
+        stack.distribution = .fillProportionally
+        stack.spacing = 4
+        stack.frame = NSRect(x: 8, y: 8, width: bounds.width - 16, height: 28)
         addSubview(stack)
     }
 
@@ -378,6 +421,8 @@ private final class QuickAccessCardView: NSView {
 
     @objc private func handleSave() { onSave() }
     @objc private func handlePin() { onPin() }
+    @objc private func handleOCR() { onOCR() }
+    @objc private func handleAnnotate() { onAnnotate?() }
     @objc private func handleDelete() { onDelete() }
     @objc private func handleClose() { onClose() }
 }

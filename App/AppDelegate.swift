@@ -8,6 +8,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var statusItem: NSStatusItem?
     private let coordinator = CaptureCoordinator()
     private var settingsWindow: NSWindow?
+    private var historyPopover: NSPopover?
     private var openRegularWindows: Set<ObjectIdentifier> = []
 
     static func main() {
@@ -56,6 +57,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         menu.addItem(.separator())
 
+        let historyItem = NSMenuItem(title: "Capture History…", action: #selector(toggleHistoryPopover), keyEquivalent: "h")
+        historyItem.target = self
+        menu.addItem(historyItem)
+
         let settingsItem = NSMenuItem(title: "Settings…", action: #selector(openSettings), keyEquivalent: ",")
         settingsItem.target = self
         menu.addItem(settingsItem)
@@ -77,6 +82,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         coordinator.perform(action)
     }
 
+    @objc private func toggleHistoryPopover() {
+        if let popover = historyPopover, popover.isShown {
+            popover.performClose(nil)
+            return
+        }
+        guard let button = statusItem?.button else { return }
+
+        let popover = NSPopover()
+        popover.behavior = .transient
+        popover.contentSize = NSSize(width: 340, height: 420)
+        popover.contentViewController = NSHostingController(
+            rootView: HistoryPopoverView(
+                history: coordinator.history,
+                onOpen: { [weak self] item in
+                    self?.historyPopover?.performClose(nil)
+                    self?.coordinator.openHistoryItem(item)
+                },
+                onCopy: { [weak self] item in
+                    self?.coordinator.copyHistoryItem(item)
+                },
+                onDelete: { [weak self] item in
+                    self?.coordinator.history.delete(itemID: item.id)
+                }
+            )
+        )
+        historyPopover = popover
+        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
     @objc private func openSettings() {
         if let existing = settingsWindow {
             registerRegularWindow(existing)
@@ -89,6 +124,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             settings: coordinator.settings,
             hotkeys: coordinator.hotkeys,
             permissions: coordinator.permissions,
+            history: coordinator.history,
             onHotkeysChanged: { [weak self] in
                 self?.coordinator.reloadHotkeys()
                 self?.rebuildMenu()
@@ -99,7 +135,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let window = NSWindow(contentViewController: hostingController)
         window.title = "QuickShot Settings"
         window.styleMask = [.titled, .closable, .miniaturizable]
-        window.setContentSize(NSSize(width: 480, height: 460))
+        window.setContentSize(NSSize(width: 500, height: 580))
         window.center()
         window.isReleasedWhenClosed = false
         window.delegate = self
@@ -132,12 +168,124 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 }
 
-// MARK: - SwiftUI Settings View (Milestone 1)
+// MARK: - History Popover View
+
+private struct HistoryPopoverView: View {
+    @ObservedObject var history: HistoryStore
+    let onOpen: (CaptureItem) -> Void
+    let onCopy: (CaptureItem) -> Void
+    let onDelete: (CaptureItem) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text("Capture History")
+                    .font(.headline)
+                Spacer()
+                Text("\(history.items.count) items")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(12)
+
+            Divider()
+
+            if history.items.isEmpty {
+                VStack(spacing: 8) {
+                    Image(systemName: "photo.on.rectangle.angled")
+                        .font(.largeTitle)
+                        .foregroundStyle(.secondary)
+                    Text("No captures yet")
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 8) {
+                        ForEach(history.items) { item in
+                            HistoryRowView(
+                                item: item,
+                                thumbnail: history.loadThumbnailNSImage(for: item),
+                                onOpen: { onOpen(item) },
+                                onCopy: { onCopy(item) },
+                                onDelete: { onDelete(item) }
+                            )
+                        }
+                    }
+                    .padding(10)
+                }
+            }
+        }
+        .frame(width: 340, height: 420)
+    }
+}
+
+private struct HistoryRowView: View {
+    let item: CaptureItem
+    let thumbnail: NSImage?
+    let onOpen: () -> Void
+    let onCopy: () -> Void
+    let onDelete: () -> Void
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Group {
+                if let thumbnail {
+                    Image(nsImage: thumbnail)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                } else {
+                    Color.secondary.opacity(0.2)
+                        .overlay(Image(systemName: "photo").foregroundStyle(.secondary))
+                }
+            }
+            .frame(width: 68, height: 48)
+            .clipShape(RoundedRectangle(cornerRadius: 6))
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("\(Int(item.pixelSize.width)) × \(Int(item.pixelSize.height)) • \(item.kind.rawValue.uppercased())")
+                    .font(.caption.weight(.semibold))
+                Text(item.createdAt, style: .relative)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer()
+
+            HStack(spacing: 4) {
+                Button(action: onOpen) {
+                    Image(systemName: "arrow.up.forward.square")
+                }
+                .buttonStyle(.borderless)
+                .help("Open")
+
+                Button(action: onCopy) {
+                    Image(systemName: "doc.on.doc")
+                }
+                .buttonStyle(.borderless)
+                .help("Copy")
+
+                Button(action: onDelete) {
+                    Image(systemName: "trash")
+                        .foregroundStyle(.red)
+                }
+                .buttonStyle(.borderless)
+                .help("Delete")
+            }
+        }
+        .padding(8)
+        .background(Color.primary.opacity(0.05))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+}
+
+// MARK: - SwiftUI Settings View
 
 private struct SettingsView: View {
     @ObservedObject var settings: SettingsStore
     @ObservedObject var hotkeys: HotkeyManager
     @ObservedObject var permissions: PermissionManager
+    @ObservedObject var history: HistoryStore
     let onHotkeysChanged: () -> Void
 
     @State private var recordingAction: CaptureAction?
@@ -214,6 +362,28 @@ private struct SettingsView: View {
                         .frame(width: 34, alignment: .trailing)
                 }
             }
+
+            Section("OCR") {
+                Toggle("Use language correction (keep off for code)", isOn: $settings.ocrUsesLanguageCorrection)
+            }
+
+            Section("History Limits") {
+                HStack {
+                    Text("Max total size")
+                    Slider(value: $settings.historyMaxSizeMB, in: 50...2000, step: 50)
+                    Text("\(Int(settings.historyMaxSizeMB)) MB")
+                        .monospacedDigit()
+                        .frame(width: 64, alignment: .trailing)
+                }
+                .onChange(of: settings.historyMaxSizeMB) { _, newValue in
+                    history.enforceLimits(maxSizeMB: newValue, maxAgeDays: settings.historyMaxAgeDays)
+                }
+
+                Stepper("Max age: \(settings.historyMaxAgeDays) days", value: $settings.historyMaxAgeDays, in: 1...365)
+                    .onChange(of: settings.historyMaxAgeDays) { _, newValue in
+                        history.enforceLimits(maxSizeMB: settings.historyMaxSizeMB, maxAgeDays: newValue)
+                    }
+            }
         }
         .formStyle(.grouped)
         .padding()
@@ -278,13 +448,13 @@ private final class KeyCaptureNSView: NSView {
             super.keyDown(with: event)
             return
         }
-        if event.keyCode == 53 { // Esc cancels recording
+        if event.keyCode == 53 {
             onCancel?()
             return
         }
 
         let mods = carbonModifiers(from: event.modifierFlags)
-        guard mods != 0 else { return } // Require at least one modifier key
+        guard mods != 0 else { return }
 
         onCaptured?(HotkeyShortcut(keyCode: UInt32(event.keyCode), modifiers: mods))
     }
