@@ -3,6 +3,7 @@ import AVFoundation
 import CoreMedia
 import Foundation
 @preconcurrency import ScreenCaptureKit
+import SwiftUI
 
 enum VideoCodecOption: String, CaseIterable, Codable, Identifiable, Sendable {
     case h264
@@ -69,6 +70,7 @@ final class VideoRecorderEngine: NSObject, ObservableObject {
 
     private var stream: SCStream?
     private var borderPanel: RecordingBorderPanel?
+    private var controlBarPanel: NSPanel?
     private var writerState: WriterPipelineState?
     private var elapsedTimer: Timer?
     private var activeStartDate: Date?
@@ -196,6 +198,8 @@ final class VideoRecorderEngine: NSObject, ObservableObject {
             borderPanel = panel
         }
 
+        showRecordingControlBar(near: borderFrameAppKit)
+
         let scStream = SCStream(filter: filter, configuration: config, delegate: self)
         try scStream.addStreamOutput(state, type: .screen, sampleHandlerQueue: videoQueue)
         if captureSystemAudio {
@@ -211,6 +215,8 @@ final class VideoRecorderEngine: NSObject, ObservableObject {
         } catch {
             borderPanel?.orderOut(nil)
             borderPanel = nil
+            controlBarPanel?.orderOut(nil)
+            controlBarPanel = nil
             stream = nil
             writerState = nil
             throw error
@@ -248,6 +254,8 @@ final class VideoRecorderEngine: NSObject, ObservableObject {
         elapsedTimer = nil
         borderPanel?.orderOut(nil)
         borderPanel = nil
+        controlBarPanel?.orderOut(nil)
+        controlBarPanel = nil
 
         if let start = activeStartDate {
             accumulatedActiveTime += Date().timeIntervalSince(start)
@@ -286,6 +294,63 @@ final class VideoRecorderEngine: NSObject, ObservableObject {
                 self.elapsedSeconds = self.accumulatedActiveTime + running
             }
         }
+    }
+
+    static func formattedDuration(_ seconds: TimeInterval) -> String {
+        let total = max(0, Int(seconds.rounded(.down)))
+        let mins = total / 60
+        let secs = total % 60
+        return String(format: "%02d:%02d", mins, secs)
+    }
+
+    private func showRecordingControlBar(near targetRect: CGRect?) {
+        controlBarPanel?.orderOut(nil)
+        let barSize = NSSize(width: 244, height: 42)
+        let screenFrame = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
+            ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+
+        let origin: NSPoint
+        if let rect = targetRect {
+            let x = min(max(rect.midX - barSize.width / 2, screenFrame.minX + 12), screenFrame.maxX - barSize.width - 12)
+            var y = rect.minY - barSize.height - 12
+            if y < screenFrame.minY + 12 {
+                y = min(rect.maxY + 12, screenFrame.maxY - barSize.height - 12)
+            }
+            origin = NSPoint(x: x, y: y)
+        } else {
+            origin = NSPoint(
+                x: screenFrame.midX - barSize.width / 2,
+                y: screenFrame.maxY - barSize.height - 16
+            )
+        }
+
+        let panel = NSPanel(
+            contentRect: NSRect(origin: origin, size: barSize),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        panel.level = .floating
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.isMovableByWindowBackground = true
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+
+        let view = RecordingControlBarView(
+            recorder: self,
+            onTogglePause: { [weak self] in
+                self?.togglePause()
+            },
+            onStop: { [weak self] in
+                Task { @MainActor in
+                    await self?.stopRecording()
+                }
+            }
+        )
+        panel.contentView = NSHostingView(rootView: view)
+        panel.orderFrontRegardless()
+        controlBarPanel = panel
     }
 
     private static func firstFrameThumbnail(of url: URL) async -> CGImage? {
@@ -529,5 +594,55 @@ private final class BorderOutlineView: NSView {
         path.lineWidth = 3.0
         NSColor.systemRed.withAlphaComponent(0.9).setStroke()
         path.stroke()
+    }
+}
+
+private struct RecordingControlBarView: View {
+    @ObservedObject var recorder: VideoRecorderEngine
+    let onTogglePause: () -> Void
+    let onStop: () -> Void
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Circle()
+                .fill(recorder.isPaused ? Color.orange : Color.red)
+                .frame(width: 10, height: 10)
+
+            Text(recorder.isPaused ? "PAUSED" : "REC")
+                .font(.caption.weight(.bold))
+                .foregroundStyle(recorder.isPaused ? .orange : .red)
+
+            Text(VideoRecorderEngine.formattedDuration(recorder.elapsedSeconds))
+                .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                .monospacedDigit()
+
+            Spacer()
+
+            Button(action: onTogglePause) {
+                Image(systemName: recorder.isPaused ? "play.fill" : "pause.fill")
+                    .frame(width: 22, height: 22)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .help(recorder.isPaused ? "Resume Recording" : "Pause Recording")
+
+            Button(action: onStop) {
+                Image(systemName: "stop.fill")
+                    .foregroundStyle(.white)
+                    .frame(width: 22, height: 22)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.red)
+            .controlSize(.small)
+            .help("Stop Recording")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(.ultraThickMaterial)
+        .clipShape(Capsule())
+        .overlay(
+            Capsule()
+                .stroke(Color.white.opacity(0.18), lineWidth: 1)
+        )
     }
 }

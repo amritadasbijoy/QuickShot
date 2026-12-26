@@ -1,5 +1,6 @@
 import AppKit
 import Carbon
+import Combine
 import SwiftUI
 
 @main
@@ -10,6 +11,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var settingsWindow: NSWindow?
     private var historyPopover: NSPopover?
     private var openRegularWindows: Set<ObjectIdentifier> = []
+    private var cancellables: Set<AnyCancellable> = []
 
     static func main() {
         let app = NSApplication.shared
@@ -51,6 +53,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self?.updateStatusBarAppearance()
             self?.rebuildMenu()
         }
+        coordinator.videoRecorder.$elapsedSeconds
+            .combineLatest(coordinator.videoRecorder.$isRecording, coordinator.videoRecorder.$isPaused)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _, _, _ in
+                self?.updateStatusBarAppearance()
+            }
+            .store(in: &cancellables)
         setupMenuBar()
         coordinator.start()
     }
@@ -86,12 +95,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard let button = statusItem?.button else { return }
         if coordinator.videoRecorder.isRecording {
             let symbol = coordinator.videoRecorder.isPaused ? "pause.circle.fill" : "record.circle.fill"
-            button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Recording")
-            button.contentTintColor = .systemRed
+            let config = NSImage.SymbolConfiguration(paletteColors: [coordinator.videoRecorder.isPaused ? .systemOrange : .systemRed])
+            let img = NSImage(systemSymbolName: symbol, accessibilityDescription: "Recording")?
+                .withSymbolConfiguration(config)
+            img?.isTemplate = false
+            button.image = img
+            button.imagePosition = .imageLeading
+            let timerText = VideoRecorderEngine.formattedDuration(coordinator.videoRecorder.elapsedSeconds)
+            button.attributedTitle = NSAttributedString(
+                string: " \(timerText)",
+                attributes: [
+                    .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold),
+                    .foregroundColor: coordinator.videoRecorder.isPaused ? NSColor.systemOrange : NSColor.systemRed
+                ]
+            )
         } else {
             button.image = NSImage(systemSymbolName: "camera.viewfinder", accessibilityDescription: "QuickShot")
             button.image?.isTemplate = true
-            button.contentTintColor = nil
+            button.title = ""
+            button.attributedTitle = NSAttributedString(string: "")
         }
     }
 
