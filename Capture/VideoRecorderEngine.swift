@@ -44,6 +44,7 @@ enum VideoRecorderError: LocalizedError {
     case displayNotFound
     case writerSetupFailed(String)
     case lowDiskSpace(availableMB: Int)
+    case noFramesCaptured
 
     var errorDescription: String? {
         switch self {
@@ -51,12 +52,13 @@ enum VideoRecorderError: LocalizedError {
         case .displayNotFound: return "Could not find the target display for recording."
         case .writerSetupFailed(let reason): return "Video writer setup failed: \(reason)"
         case .lowDiskSpace(let mb): return "Low disk space (\(mb) MB available). Free up space before recording."
+        case .noFramesCaptured: return "No video frames were captured. Check Screen Recording permission and try again."
         }
     }
 }
 
-/// Live screen recorder using `SCStream` -> `AVAssetWriter` with single-track audio mixing
-/// and pause/resume timestamp shifting.
+/// Live screen recorder using `SCStream` -> `AVAssetWriter` (via `AVAssetWriterInputPixelBufferAdaptor`)
+/// with single-track audio mixing and pause/resume timestamp shifting.
 @MainActor
 final class VideoRecorderEngine: NSObject, ObservableObject {
     @Published private(set) var isRecording: Bool = false
@@ -108,7 +110,7 @@ final class VideoRecorderEngine: NSObject, ObservableObject {
 
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         let ownPID = ProcessInfo.processInfo.processIdentifier
-        let ownWindows = content.windows.filter { $0.owningApplication?.processID == ownPID }
+        let ownApps = content.applications.filter { $0.processID == ownPID }
 
         let filter: SCContentFilter
         let config = SCStreamConfiguration()
@@ -119,7 +121,6 @@ final class VideoRecorderEngine: NSObject, ObservableObject {
             guard let scDisplay = content.displays.first(where: { $0.displayID == display.displayID }) else {
                 throw VideoRecorderError.displayNotFound
             }
-            // Show border first, then exclude all own windows (including the border) from the filter
             let localAppKit = CoordinateSpace.imagePixelsToLocalAppKit(pixelRect, in: display)
             let globalAppKit = CoordinateSpace.localAppKitToGlobal(localAppKit, in: display)
             borderFrameAppKit = globalAppKit
@@ -129,7 +130,7 @@ final class VideoRecorderEngine: NSObject, ObservableObject {
             currentPixelSize = CGSize(width: evenW, height: evenH)
             currentScale = display.scale
 
-            filter = SCContentFilter(display: scDisplay, excludingWindows: ownWindows)
+            filter = SCContentFilter(display: scDisplay, excludingApplications: ownApps, exceptingWindows: [])
             config.sourceRect = CGRect(
                 x: pixelRect.minX / display.scale,
                 y: pixelRect.minY / display.scale,
@@ -160,12 +161,13 @@ final class VideoRecorderEngine: NSObject, ObservableObject {
             let evenH = Self.evenDimension(display.capturePixelSize.height)
             currentPixelSize = CGSize(width: evenW, height: evenH)
             currentScale = display.scale
-            filter = SCContentFilter(display: scDisplay, excludingWindows: ownWindows)
+            filter = SCContentFilter(display: scDisplay, excludingApplications: ownApps, exceptingWindows: [])
             config.width = evenW
             config.height = evenH
         }
 
         config.minimumFrameInterval = CMTime(value: 1, timescale: 60)
+        config.queueDepth = 5
         config.pixelFormat = kCVPixelFormatType_32BGRA
         config.showsCursor = true
         config.capturesAudio = captureSystemAudio
@@ -204,7 +206,15 @@ final class VideoRecorderEngine: NSObject, ObservableObject {
         }
 
         stream = scStream
-        try await scStream.startCapture()
+        do {
+            try await scStream.startCapture()
+        } catch {
+            borderPanel?.orderOut(nil)
+            borderPanel = nil
+            stream = nil
+            writerState = nil
+            throw error
+        }
 
         isRecording = true
         isPaused = false
@@ -301,12 +311,16 @@ private final class WriterPipelineState: NSObject, SCStreamOutput, @unchecked Se
     private let lock = NSLock()
     private let assetWriter: AVAssetWriter
     private let videoInput: AVAssetWriterInput
+    private let pixelBufferAdaptor: AVAssetWriterInputPixelBufferAdaptor
     private let audioInput: AVAssetWriterInput?
     private let captureSystemAudio: Bool
     private let captureMicrophone: Bool
     private let audioMixer = AudioMixer()
 
     private var hasStartedSession = false
+    private var sessionStartPTS: CMTime = .invalid
+    private var lastAppendedVideoPTS: CMTime = .invalid
+    private var lastAppendedAudioPTS: CMTime = .invalid
     private var isFinishing = false
     private var wantPaused = false
     private var shifter = TimestampShifter()
@@ -324,12 +338,13 @@ private final class WriterPipelineState: NSObject, SCStreamOutput, @unchecked Se
         self.captureMicrophone = captureMicrophone
 
         let writer = try AVAssetWriter(outputURL: outputURL, fileType: .mp4)
+        let bitRate = min(24_000_000, max(4_000_000, width * height * 6))
         let videoSettings: [String: Any] = [
             AVVideoCodecKey: codec,
             AVVideoWidthKey: width,
             AVVideoHeightKey: height,
             AVVideoCompressionPropertiesKey: [
-                AVVideoAverageBitRateKey: max(4_000_000, width * height * 6)
+                AVVideoAverageBitRateKey: bitRate
             ]
         ]
         let vInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
@@ -338,6 +353,15 @@ private final class WriterPipelineState: NSObject, SCStreamOutput, @unchecked Se
             throw VideoRecorderError.writerSetupFailed("Cannot add video input")
         }
         writer.add(vInput)
+
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(
+            assetWriterInput: vInput,
+            sourcePixelBufferAttributes: [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferWidthKey as String: width,
+                kCVPixelBufferHeightKey as String: height
+            ]
+        )
 
         var aInput: AVAssetWriterInput?
         if captureSystemAudio || captureMicrophone {
@@ -357,18 +381,19 @@ private final class WriterPipelineState: NSObject, SCStreamOutput, @unchecked Se
 
         self.assetWriter = writer
         self.videoInput = vInput
+        self.pixelBufferAdaptor = adaptor
         self.audioInput = aInput
         super.init()
     }
 
     func setPaused(_ paused: Bool) {
-        lock.lock()
-        wantPaused = paused
-        if paused, lastRawVideoPTS.isValid {
-            shifter.pause(at: lastRawVideoPTS)
-            audioMixer.clear()
+        lock.withLock {
+            wantPaused = paused
+            if paused, lastRawVideoPTS.isValid {
+                shifter.pause(at: lastRawVideoPTS)
+                audioMixer.clear()
+            }
         }
-        lock.unlock()
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
@@ -382,6 +407,17 @@ private final class WriterPipelineState: NSObject, SCStreamOutput, @unchecked Se
         guard rawPTS.isValid else { return }
 
         if type == .screen {
+            // ScreenCaptureKit sends .idle / .started / .blank buffers without image data; skip them!
+            guard let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
+                  let statusRaw = attachments.first?[.status] as? Int,
+                  let status = SCFrameStatus(rawValue: statusRaw),
+                  status == .complete else {
+                return
+            }
+            guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
+                return
+            }
+
             lastRawVideoPTS = rawPTS
             if wantPaused {
                 if !shifter.isPaused {
@@ -395,14 +431,18 @@ private final class WriterPipelineState: NSObject, SCStreamOutput, @unchecked Se
             let adjustedPTS = shifter.adjustedPTS(for: rawPTS)
 
             if !hasStartedSession {
-                assetWriter.startWriting()
+                guard assetWriter.startWriting() else { return }
                 assetWriter.startSession(atSourceTime: adjustedPTS)
+                sessionStartPTS = adjustedPTS
                 hasStartedSession = true
             }
 
             guard assetWriter.status == .writing, videoInput.isReadyForMoreMediaData else { return }
-            if let shifted = Self.retiming(sampleBuffer: sampleBuffer, newPTS: adjustedPTS) {
-                videoInput.append(shifted)
+            if lastAppendedVideoPTS.isValid && adjustedPTS <= lastAppendedVideoPTS {
+                return
+            }
+            if pixelBufferAdaptor.append(pixelBuffer, withPresentationTime: adjustedPTS) {
+                lastAppendedVideoPTS = adjustedPTS
             }
             return
         }
@@ -414,6 +454,10 @@ private final class WriterPipelineState: NSObject, SCStreamOutput, @unchecked Se
         }
 
         let adjustedPTS = shifter.adjustedPTS(for: rawPTS)
+        guard adjustedPTS >= sessionStartPTS else { return }
+        if lastAppendedAudioPTS.isValid && adjustedPTS <= lastAppendedAudioPTS {
+            return
+        }
 
         switch type {
         case .microphone:
@@ -421,13 +465,17 @@ private final class WriterPipelineState: NSObject, SCStreamOutput, @unchecked Se
                 audioMixer.pushMicrophoneBuffer(sampleBuffer)
             } else if audioInput.isReadyForMoreMediaData,
                       let normalized = audioMixer.normalizeMicrophoneOnly(sampleBuffer, adjustedPTS: adjustedPTS) {
-                audioInput.append(normalized)
+                if audioInput.append(normalized) {
+                    lastAppendedAudioPTS = adjustedPTS
+                }
             }
 
         case .audio:
             if audioInput.isReadyForMoreMediaData,
                let mixed = audioMixer.mixWithSystemAudio(sampleBuffer, adjustedPTS: adjustedPTS, mixMicrophone: captureMicrophone) {
-                audioInput.append(mixed)
+                if audioInput.append(mixed) {
+                    lastAppendedAudioPTS = adjustedPTS
+                }
             }
 
         default:
@@ -441,7 +489,9 @@ private final class WriterPipelineState: NSObject, SCStreamOutput, @unchecked Se
             return hasStartedSession
         }
 
-        guard started else { return }
+        guard started else {
+            throw VideoRecorderError.noFramesCaptured
+        }
         videoInput.markAsFinished()
         audioInput?.markAsFinished()
         await assetWriter.finishWriting()
@@ -449,33 +499,9 @@ private final class WriterPipelineState: NSObject, SCStreamOutput, @unchecked Se
             throw error
         }
     }
-
-    private static func retiming(sampleBuffer: CMSampleBuffer, newPTS: CMTime) -> CMSampleBuffer? {
-        var count: CMItemCount = 0
-        CMSampleBufferGetSampleTimingInfoArray(sampleBuffer, entryCount: 0, arrayToFill: nil, entriesNeededOut: &count)
-        guard count > 0 else { return sampleBuffer }
-
-        var timings = [CMSampleTimingInfo](repeating: CMSampleTimingInfo(), count: count)
-        CMSampleBufferGetSampleTimingInfoArray(sampleBuffer, entryCount: count, arrayToFill: &timings, entriesNeededOut: nil)
-        for i in 0..<timings.count {
-            timings[i].presentationTimeStamp = newPTS
-            if timings[i].decodeTimeStamp.isValid {
-                timings[i].decodeTimeStamp = newPTS
-            }
-        }
-        var copy: CMSampleBuffer?
-        CMSampleBufferCreateCopyWithNewTiming(
-            allocator: kCFAllocatorDefault,
-            sampleBuffer: sampleBuffer,
-            sampleTimingEntryCount: count,
-            sampleTimingArray: &timings,
-            sampleBufferOut: &copy
-        )
-        return copy
-    }
 }
 
-/// Thin non-interactive recording border panel (excluded from SCContentFilter).
+/// Thin non-interactive recording border panel (excluded from SCContentFilter via excludingApplications).
 private final class RecordingBorderPanel: NSPanel {
     init(targetRect: CGRect) {
         let padded = targetRect.insetBy(dx: -3, dy: -3)
