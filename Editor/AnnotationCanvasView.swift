@@ -44,6 +44,21 @@ enum EditorTool: String, CaseIterable, Identifiable {
         case .crop: return "crop"
         }
     }
+
+    var shortcutKey: KeyEquivalent {
+        switch self {
+        case .select: return "v"
+        case .arrow: return "a"
+        case .line: return "l"
+        case .rectangle: return "r"
+        case .ellipse: return "o"
+        case .text: return "t"
+        case .highlight: return "h"
+        case .counter: return "n"
+        case .redaction: return "b"
+        case .crop: return "c"
+        }
+    }
 }
 
 @MainActor
@@ -246,6 +261,19 @@ struct AnnotationCanvasView: View {
                 }
                 .frame(width: displayW, height: displayH)
                 .contentShape(Rectangle())
+                .onTapGesture(count: 2) { location in
+                    guard !isBackgroundActive else { return }
+                    let pixelPoint = CGPoint(
+                        x: min(max(location.x / max(displayW, 1) * baseW, 0), baseW),
+                        y: min(max(location.y / max(displayH, 1) * baseH, 0), baseH)
+                    )
+                    if let hit = viewModel.document.elements.reversed().first(where: { $0.frame.insetBy(dx: -8, dy: -8).contains(pixelPoint) }),
+                       case .text(let content, _, _) = hit.kind {
+                        viewModel.selectedElementID = hit.id
+                        editingTextValue = content
+                        editingTextElementID = hit.id
+                    }
+                }
                 .gesture(
                     DragGesture(minimumDistance: 0)
                         .onChanged { value in

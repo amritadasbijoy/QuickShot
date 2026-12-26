@@ -9,6 +9,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var statusItem: NSStatusItem?
     private let coordinator = CaptureCoordinator()
     private var settingsWindow: NSWindow?
+    private var welcomeWindow: NSWindow?
     private var historyPopover: NSPopover?
     private var openRegularWindows: Set<ObjectIdentifier> = []
     private var cancellables: Set<AnyCancellable> = []
@@ -62,6 +63,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             .store(in: &cancellables)
         setupMenuBar()
         coordinator.start()
+
+        if !coordinator.settings.hasShownWelcome {
+            openWelcomeWindow()
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -123,40 +128,68 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if coordinator.videoRecorder.isRecording {
             let pauseTitle = coordinator.videoRecorder.isPaused ? "Resume Recording" : "Pause Recording"
             let pauseItem = NSMenuItem(title: pauseTitle, action: #selector(handleTogglePauseRecording), keyEquivalent: "")
+            pauseItem.image = NSImage(systemSymbolName: coordinator.videoRecorder.isPaused ? "play.fill" : "pause.fill", accessibilityDescription: nil)
             pauseItem.target = self
             menu.addItem(pauseItem)
 
             let stopItem = NSMenuItem(title: "Stop Recording", action: #selector(handleStopRecording), keyEquivalent: "")
+            stopItem.image = NSImage(systemSymbolName: "stop.circle.fill", accessibilityDescription: nil)
             stopItem.target = self
             menu.addItem(stopItem)
             menu.addItem(.separator())
         }
 
-        for action in CaptureAction.allCases {
-            let shortcut = coordinator.settings.shortcut(for: action)
-            let menuItem = NSMenuItem(
-                title: "\(action.title)  (\(shortcut.displayString))",
-                action: #selector(handleMenuCaptureAction(_:)),
-                keyEquivalent: ""
-            )
-            menuItem.target = self
-            menuItem.representedObject = action.rawValue
-            menu.addItem(menuItem)
+        // Section 1: Screenshots
+        addSectionHeader("Capture", to: menu)
+        for action in [CaptureAction.areaCapture, .windowCapture, .fullscreenCapture, .previousAreaCapture, .scrollingCapture] {
+            menu.addItem(makeActionMenuItem(for: action))
         }
-
-        let fullscreenRec = NSMenuItem(title: "Record Fullscreen", action: #selector(handleRecordFullscreen), keyEquivalent: "")
-        fullscreenRec.target = self
-        menu.addItem(fullscreenRec)
 
         menu.addItem(.separator())
 
-        let historyItem = NSMenuItem(title: "Capture History…", action: #selector(toggleHistoryPopover), keyEquivalent: "h")
+        // Section 2: Screen Recording + 1-click audio toggles
+        addSectionHeader("Record", to: menu)
+        menu.addItem(makeActionMenuItem(for: .recordVideo))
+
+        let fullscreenRec = NSMenuItem(title: "Record Fullscreen", action: #selector(handleRecordFullscreen), keyEquivalent: "")
+        fullscreenRec.image = NSImage(systemSymbolName: "display", accessibilityDescription: nil)
+        fullscreenRec.target = self
+        menu.addItem(fullscreenRec)
+
+        let sysAudioItem = NSMenuItem(title: "Record System Audio", action: #selector(handleToggleSystemAudio), keyEquivalent: "")
+        sysAudioItem.state = coordinator.settings.recordSystemAudio ? .on : .off
+        sysAudioItem.image = NSImage(systemSymbolName: "speaker.wave.2", accessibilityDescription: nil)
+        sysAudioItem.target = self
+        menu.addItem(sysAudioItem)
+
+        let micItem = NSMenuItem(title: "Record Microphone", action: #selector(handleToggleMicrophone), keyEquivalent: "")
+        micItem.state = coordinator.settings.recordMicrophone ? .on : .off
+        micItem.image = NSImage(systemSymbolName: "mic", accessibilityDescription: nil)
+        micItem.target = self
+        menu.addItem(micItem)
+
+        menu.addItem(.separator())
+
+        // Section 3: Tools
+        addSectionHeader("Tools", to: menu)
+        menu.addItem(makeActionMenuItem(for: .ocrCapture))
+
+        let historyItem = NSMenuItem(title: "Capture History…", action: #selector(toggleHistoryPopover), keyEquivalent: "")
+        historyItem.image = NSImage(systemSymbolName: "clock.arrow.circlepath", accessibilityDescription: nil)
         historyItem.target = self
         menu.addItem(historyItem)
 
+        menu.addItem(.separator())
+
         let settingsItem = NSMenuItem(title: "Settings…", action: #selector(openSettings), keyEquivalent: ",")
+        settingsItem.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: nil)
         settingsItem.target = self
         menu.addItem(settingsItem)
+
+        let welcomeItem = NSMenuItem(title: "Quick Start Guide…", action: #selector(openWelcomeWindow), keyEquivalent: "")
+        welcomeItem.image = NSImage(systemSymbolName: "sparkles", accessibilityDescription: nil)
+        welcomeItem.target = self
+        menu.addItem(welcomeItem)
 
         menu.addItem(.separator())
 
@@ -165,6 +198,71 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         menu.addItem(quitItem)
 
         statusItem?.menu = menu
+    }
+
+    private func addSectionHeader(_ title: String, to menu: NSMenu) {
+        let header = NSMenuItem.sectionHeader(title: title)
+        menu.addItem(header)
+    }
+
+    private func makeActionMenuItem(for action: CaptureAction) -> NSMenuItem {
+        let shortcut = coordinator.settings.shortcut(for: action)
+        let item = NSMenuItem(
+            title: action.title,
+            action: #selector(handleMenuCaptureAction(_:)),
+            keyEquivalent: shortcut.menuKeyEquivalent
+        )
+        item.keyEquivalentModifierMask = shortcut.menuModifierMask
+        item.image = NSImage(systemSymbolName: action.symbolName, accessibilityDescription: action.title)
+        item.target = self
+        item.representedObject = action.rawValue
+        return item
+    }
+
+    @objc private func handleToggleSystemAudio() {
+        coordinator.settings.recordSystemAudio.toggle()
+        rebuildMenu()
+    }
+
+    @objc private func handleToggleMicrophone() {
+        coordinator.settings.recordMicrophone.toggle()
+        rebuildMenu()
+    }
+
+    @objc private func openWelcomeWindow() {
+        if let existing = welcomeWindow {
+            registerRegularWindow(existing)
+            existing.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+
+        let view = WelcomeView(
+            settings: coordinator.settings,
+            permissions: coordinator.permissions,
+            onTryCapture: { [weak self] in
+                self?.coordinator.settings.hasShownWelcome = true
+                self?.welcomeWindow?.close()
+                self?.coordinator.perform(.areaCapture)
+            },
+            onDismiss: { [weak self] in
+                self?.coordinator.settings.hasShownWelcome = true
+                self?.welcomeWindow?.close()
+            }
+        )
+        let hosting = NSHostingController(rootView: view)
+        let window = NSWindow(contentViewController: hosting)
+        window.title = "Welcome to QuickShot"
+        window.styleMask = [.titled, .closable]
+        window.setContentSize(NSSize(width: 480, height: 470))
+        window.center()
+        window.isReleasedWhenClosed = false
+        window.delegate = self
+
+        welcomeWindow = window
+        registerRegularWindow(window)
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
     }
 
     @objc private func handleMenuCaptureAction(_ sender: NSMenuItem) {
@@ -453,6 +551,11 @@ private struct SettingsView: View {
             }
 
             Section("Capture & Quick Access") {
+                Toggle("Automatically copy screenshots to clipboard", isOn: $settings.autoCopyToClipboard)
+                Toggle("Launch QuickShot at login", isOn: Binding(
+                    get: { settings.launchAtLogin },
+                    set: { settings.setLaunchAtLogin($0) }
+                ))
                 Toggle("Include shadow on window captures", isOn: $settings.includeWindowShadow)
 
                 Picker("Quick Access corner", selection: $settings.overlayCorner) {
@@ -506,6 +609,116 @@ private struct SettingsView: View {
         .padding()
         .onAppear {
             permissions.refreshStatus()
+            settings.refreshLaunchAtLoginStatus()
+        }
+    }
+}
+
+// MARK: - First-Launch Welcome / Quick Start Guide
+
+private struct WelcomeView: View {
+    @ObservedObject var settings: SettingsStore
+    @ObservedObject var permissions: PermissionManager
+    let onTryCapture: () -> Void
+    let onDismiss: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            HStack(spacing: 14) {
+                Image(systemName: "camera.viewfinder")
+                    .font(.system(size: 38, weight: .semibold))
+                    .foregroundStyle(Color.accentColor)
+                    .frame(width: 56, height: 56)
+                    .background(Color.accentColor.opacity(0.12))
+                    .clipShape(RoundedRectangle(cornerRadius: 14))
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Welcome to QuickShot")
+                        .font(.title2.bold())
+                    Text("Fast, private screenshots, OCR, and screen recording — right from your menu bar.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 12) {
+                WelcomeRow(
+                    icon: "menubar.arrow.up.rectangle",
+                    title: "Lives in Your Menu Bar",
+                    detail: "Click the camera icon at the top-right of your screen anytime, or use global shortcuts."
+                )
+                WelcomeRow(
+                    icon: "keyboard",
+                    title: "Essential Shortcuts",
+                    detail: "\(settings.shortcut(for: .areaCapture).displayString) Area/Window  •  \(settings.shortcut(for: .recordVideo).displayString) Record Video  •  \(settings.shortcut(for: .ocrCapture).displayString) Copy Text (OCR)"
+                )
+                WelcomeRow(
+                    icon: "hand.draw",
+                    title: "Snap, Drag, or Paste Immediately",
+                    detail: "Screenshots auto-copy to your clipboard and appear as a floating card you can drag straight into any app."
+                )
+            }
+
+            GroupBox {
+                HStack {
+                    Image(systemName: permissions.hasScreenRecordingPermission ? "checkmark.circle.fill" : "exclamationmark.shield.fill")
+                        .foregroundStyle(permissions.hasScreenRecordingPermission ? .green : .orange)
+                        .font(.title3)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(permissions.hasScreenRecordingPermission ? "Screen Recording Ready" : "Screen Recording Permission Needed")
+                            .font(.subheadline.weight(.semibold))
+                        Text(permissions.hasScreenRecordingPermission ? "You're all set to capture." : "Grant access once in System Settings.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Spacer()
+
+                    if !permissions.hasScreenRecordingPermission {
+                        Button("Grant Access") {
+                            permissions.openScreenRecordingSettings()
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
+                .padding(4)
+            }
+
+            Spacer()
+
+            HStack {
+                Button("Got It", action: onDismiss)
+                Spacer()
+                Button("Take Your First Screenshot", action: onTryCapture)
+                    .buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(22)
+        .frame(width: 480, height: 470)
+        .onAppear {
+            permissions.refreshStatus()
+        }
+    }
+}
+
+private struct WelcomeRow: View {
+    let icon: String
+    let title: String
+    let detail: String
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: icon)
+                .font(.title3)
+                .foregroundStyle(Color.accentColor)
+                .frame(width: 26)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.subheadline.weight(.semibold))
+                Text(detail).font(.caption).foregroundStyle(.secondary)
+            }
         }
     }
 }

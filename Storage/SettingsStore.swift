@@ -1,7 +1,9 @@
+import AppKit
 import Carbon
 import Combine
 import CoreGraphics
 import Foundation
+import ServiceManagement
 
 enum CaptureAction: String, CaseIterable, Codable, Identifiable, Sendable {
     case areaCapture
@@ -23,6 +25,18 @@ enum CaptureAction: String, CaseIterable, Codable, Identifiable, Sendable {
         case .ocrCapture: return "Capture Text (OCR)"
         case .recordVideo: return "Record Screen (MP4 / GIF)"
         case .scrollingCapture: return "Scrolling Capture"
+        }
+    }
+
+    var symbolName: String {
+        switch self {
+        case .areaCapture: return "viewfinder"
+        case .windowCapture: return "macwindow"
+        case .fullscreenCapture: return "rectangle.inset.filled"
+        case .previousAreaCapture: return "arrow.counterclockwise"
+        case .ocrCapture: return "text.viewfinder"
+        case .recordVideo: return "record.circle"
+        case .scrollingCapture: return "arrow.up.and.down.text.horizontal"
         }
     }
 
@@ -64,6 +78,19 @@ struct HotkeyShortcut: Codable, Equatable, Sendable {
         case .scrollingCapture:
             return HotkeyShortcut(keyCode: UInt32(kVK_ANSI_S), modifiers: ctrlShift)
         }
+    }
+
+    var menuKeyEquivalent: String {
+        Self.keyName(for: keyCode).lowercased()
+    }
+
+    var menuModifierMask: NSEvent.ModifierFlags {
+        var flags: NSEvent.ModifierFlags = []
+        if modifiers & UInt32(cmdKey) != 0 { flags.insert(.command) }
+        if modifiers & UInt32(shiftKey) != 0 { flags.insert(.shift) }
+        if modifiers & UInt32(optionKey) != 0 { flags.insert(.option) }
+        if modifiers & UInt32(controlKey) != 0 { flags.insert(.control) }
+        return flags
     }
 
     var displayString: String {
@@ -159,6 +186,8 @@ final class SettingsStore: ObservableObject {
         static let recordSystemAudio = "quickshot.recordSystemAudio"
         static let recordMicrophone = "quickshot.recordMicrophone"
         static let videoCodec = "quickshot.videoCodec"
+        static let autoCopyToClipboard = "quickshot.autoCopyToClipboard"
+        static let hasShownWelcome = "quickshot.hasShownWelcome"
     }
 
     @Published var hotkeys: [CaptureAction: HotkeyShortcut] {
@@ -204,6 +233,34 @@ final class SettingsStore: ObservableObject {
 
     @Published var videoCodec: VideoCodecOption {
         didSet { defaults.set(videoCodec.rawValue, forKey: Keys.videoCodec) }
+    }
+
+    /// Automatically copies every captured screenshot to the clipboard so snap -> Cmd+V works instantly.
+    @Published var autoCopyToClipboard: Bool {
+        didSet { defaults.set(autoCopyToClipboard, forKey: Keys.autoCopyToClipboard) }
+    }
+
+    @Published var hasShownWelcome: Bool {
+        didSet { defaults.set(hasShownWelcome, forKey: Keys.hasShownWelcome) }
+    }
+
+    @Published var launchAtLogin: Bool = false
+
+    func setLaunchAtLogin(_ enabled: Bool) {
+        do {
+            if enabled {
+                try SMAppService.mainApp.register()
+            } else {
+                try SMAppService.mainApp.unregister()
+            }
+            launchAtLogin = (SMAppService.mainApp.status == .enabled)
+        } catch {
+            launchAtLogin = (SMAppService.mainApp.status == .enabled)
+        }
+    }
+
+    func refreshLaunchAtLoginStatus() {
+        launchAtLogin = (SMAppService.mainApp.status == .enabled)
     }
 
     init(defaults: UserDefaults = .standard) {
@@ -273,6 +330,15 @@ final class SettingsStore: ObservableObject {
         } else {
             self.videoCodec = .h264
         }
+
+        if defaults.object(forKey: Keys.autoCopyToClipboard) != nil {
+            self.autoCopyToClipboard = defaults.bool(forKey: Keys.autoCopyToClipboard)
+        } else {
+            self.autoCopyToClipboard = true
+        }
+
+        self.hasShownWelcome = defaults.bool(forKey: Keys.hasShownWelcome)
+        self.launchAtLogin = (SMAppService.mainApp.status == .enabled)
     }
 
     func shortcut(for action: CaptureAction) -> HotkeyShortcut {

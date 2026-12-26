@@ -57,8 +57,8 @@ final class ScrollingCaptureEngine: ObservableObject {
         self.totalHeightPixels = Int(pixelRect.height)
         self.framesStitched = 0
         self.statusMessage = mode == .manual
-            ? "Scroll down slowly. Press Esc or Stop when done."
-            : "Auto-scrolling… Press Esc or Stop anytime."
+            ? "Scroll your trackpad or mouse wheel slowly down. Press Esc or Done when finished."
+            : "Auto-scrolling… Keep cursor inside region. Press Esc or Done anytime."
         self.isRunning = true
 
         showBorderAndHUD(display: display, pixelRect: pixelRect, permissions: permissions)

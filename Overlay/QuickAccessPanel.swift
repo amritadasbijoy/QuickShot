@@ -7,7 +7,7 @@ import UniformTypeIdentifiers
 @MainActor
 final class QuickAccessManager {
     private var cards: [QuickAccessCardPanel] = []
-    private let cardSize = NSSize(width: 312, height: 200)
+    private let cardSize = NSSize(width: 344, height: 208)
     private let cardSpacing: CGFloat = 12
     private let edgeMargin: CGFloat = 18
 
@@ -16,12 +16,13 @@ final class QuickAccessManager {
     var onAnnotateRequested: ((CaptureItem, CapturedImageResult) -> Void)?
     var onDeleteHistoryItem: ((UUID) -> Void)?
 
-    func present(result: CapturedImageResult, historyItem: CaptureItem? = nil, settings: SettingsStore) {
+    func present(result: CapturedImageResult, historyItem: CaptureItem? = nil, autoCopied: Bool = false, settings: SettingsStore) {
         let tempDragURL = try? StillCaptureEngine.writeTempDragPNG(for: result)
 
         let panel = QuickAccessCardPanel(
             result: result,
             tempDragURL: tempDragURL,
+            autoCopied: autoCopied,
             autoDismissSeconds: settings.autoDismissSeconds,
             size: cardSize,
             onCopy: {
@@ -132,6 +133,7 @@ private final class QuickAccessCardPanel: NSPanel {
     init(
         result: CapturedImageResult,
         tempDragURL: URL?,
+        autoCopied: Bool,
         autoDismissSeconds: Double,
         size: NSSize,
         onCopy: @escaping () -> Void,
@@ -164,6 +166,7 @@ private final class QuickAccessCardPanel: NSPanel {
             frame: NSRect(origin: .zero, size: size),
             result: result,
             tempDragURL: tempDragURL,
+            autoCopied: autoCopied,
             onHoverChanged: { [weak self] hovering in
                 self?.handleHoverChanged(hovering)
             },
@@ -242,6 +245,7 @@ private final class QuickAccessCardView: NSView {
     private let onHoverChanged: (Bool) -> Void
     private var trackingArea: NSTrackingArea?
     private let copyFeedbackLabel = NSTextField(labelWithString: "Copied")
+    private let dragHintLabel = NSTextField(labelWithString: "Drag to share")
 
     private let onCopy: () -> Void
     private let onSave: () -> Void
@@ -255,6 +259,7 @@ private final class QuickAccessCardView: NSView {
         frame: NSRect,
         result: CapturedImageResult,
         tempDragURL: URL?,
+        autoCopied: Bool,
         onHoverChanged: @escaping (Bool) -> Void,
         onCopy: @escaping () -> Void,
         onSave: @escaping () -> Void,
@@ -309,11 +314,14 @@ private final class QuickAccessCardView: NSView {
         addSubview(closeButton)
 
         // Dimension badge on thumbnail bottom-left
-        let dimLabel = NSTextField(labelWithString: "\(result.image.width)×\(result.image.height)")
+        let dimText = autoCopied
+            ? "\(result.image.width)×\(result.image.height) • Copied"
+            : "\(result.image.width)×\(result.image.height)"
+        let dimLabel = NSTextField(labelWithString: dimText)
         dimLabel.font = NSFont.monospacedSystemFont(ofSize: 10, weight: .medium)
-        dimLabel.textColor = NSColor.white.withAlphaComponent(0.9)
+        dimLabel.textColor = NSColor.white.withAlphaComponent(0.92)
         dimLabel.drawsBackground = true
-        dimLabel.backgroundColor = NSColor.black.withAlphaComponent(0.6)
+        dimLabel.backgroundColor = NSColor.black.withAlphaComponent(0.62)
         dimLabel.wantsLayer = true
         dimLabel.layer?.cornerRadius = 4
         dimLabel.sizeToFit()
@@ -325,6 +333,18 @@ private final class QuickAccessCardView: NSView {
         )
         addSubview(dimLabel)
 
+        // Subtle "Drag to share" affordance shown on hover
+        dragHintLabel.font = NSFont.systemFont(ofSize: 10, weight: .medium)
+        dragHintLabel.textColor = NSColor.white.withAlphaComponent(0.95)
+        dragHintLabel.drawsBackground = true
+        dragHintLabel.backgroundColor = NSColor.black.withAlphaComponent(0.65)
+        dragHintLabel.alignment = .center
+        dragHintLabel.wantsLayer = true
+        dragHintLabel.layer?.cornerRadius = 5
+        dragHintLabel.frame = NSRect(x: bounds.width - 96, y: 50, width: 80, height: 18)
+        dragHintLabel.isHidden = true
+        addSubview(dragHintLabel)
+
         // Copied feedback badge
         copyFeedbackLabel.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
         copyFeedbackLabel.textColor = .white
@@ -333,32 +353,31 @@ private final class QuickAccessCardView: NSView {
         copyFeedbackLabel.alignment = .center
         copyFeedbackLabel.wantsLayer = true
         copyFeedbackLabel.layer?.cornerRadius = 6
-        copyFeedbackLabel.frame = NSRect(x: (bounds.width - 70) / 2, y: 95, width: 70, height: 22)
+        copyFeedbackLabel.frame = NSRect(x: (bounds.width - 70) / 2, y: 98, width: 70, height: 22)
         copyFeedbackLabel.isHidden = true
         addSubview(copyFeedbackLabel)
 
-        // Action bar (only includes actions whose milestone is built)
+        // Clean, uncluttered action bar: prominent Copy & Edit + compact icon buttons with tooltips
         var actionButtons: [NSButton] = [
-            makeActionButton(title: "Copy", symbol: "doc.on.doc", action: #selector(handleCopy)),
-            makeActionButton(title: "Save", symbol: "square.and.arrow.down", action: #selector(handleSave)),
-            makeActionButton(title: "Pin", symbol: "pin", action: #selector(handlePin)),
-            makeActionButton(title: "OCR", symbol: "text.viewfinder", action: #selector(handleOCR))
+            makeActionButton(title: "Copy", symbol: "doc.on.doc", action: #selector(handleCopy), tooltip: "Copy image to clipboard")
         ]
         if onAnnotate != nil {
-            actionButtons.insert(
-                makeActionButton(title: "Edit", symbol: "pencil.tip.crop.circle", action: #selector(handleAnnotate)),
-                at: 2
+            actionButtons.append(
+                makeActionButton(title: "Edit", symbol: "pencil.tip.crop.circle", action: #selector(handleAnnotate), tooltip: "Annotate & frame screenshot")
             )
         }
-        actionButtons.append(
-            makeActionButton(title: "", symbol: "trash", action: #selector(handleDelete), tint: .systemRed)
-        )
+        actionButtons.append(contentsOf: [
+            makeIconButton(symbol: "square.and.arrow.down", action: #selector(handleSave), tooltip: "Save PNG…"),
+            makeIconButton(symbol: "pin", action: #selector(handlePin), tooltip: "Pin on top of screen"),
+            makeIconButton(symbol: "text.viewfinder", action: #selector(handleOCR), tooltip: "Copy text (OCR)"),
+            makeIconButton(symbol: "trash", action: #selector(handleDelete), tooltip: "Delete capture", tint: .systemRed)
+        ])
 
         let stack = NSStackView(views: actionButtons)
         stack.orientation = .horizontal
-        stack.distribution = .fillProportionally
-        stack.spacing = 4
-        stack.frame = NSRect(x: 8, y: 8, width: bounds.width - 16, height: 28)
+        stack.distribution = .gravityAreas
+        stack.spacing = 6
+        stack.frame = NSRect(x: 10, y: 8, width: bounds.width - 20, height: 28)
         addSubview(stack)
     }
 
@@ -383,10 +402,12 @@ private final class QuickAccessCardView: NSView {
     }
 
     override func mouseEntered(with event: NSEvent) {
+        dragHintLabel.isHidden = false
         onHoverChanged(true)
     }
 
     override func mouseExited(with event: NSEvent) {
+        dragHintLabel.isHidden = true
         onHoverChanged(false)
     }
 
@@ -394,15 +415,37 @@ private final class QuickAccessCardView: NSView {
         title: String,
         symbol: String,
         action: Selector,
+        tooltip: String,
         tint: NSColor? = nil
     ) -> NSButton {
         let button = NSButton(title: title, target: self, action: action)
         button.bezelStyle = .rounded
         button.controlSize = .small
         button.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+        button.toolTip = tooltip
         if let image = NSImage(systemSymbolName: symbol, accessibilityDescription: title) {
             button.image = image
             button.imagePosition = .imageLeading
+        }
+        if let tint {
+            button.contentTintColor = tint
+        }
+        return button
+    }
+
+    private func makeIconButton(
+        symbol: String,
+        action: Selector,
+        tooltip: String,
+        tint: NSColor? = nil
+    ) -> NSButton {
+        let button = NSButton(title: "", target: self, action: action)
+        button.bezelStyle = .rounded
+        button.controlSize = .small
+        button.toolTip = tooltip
+        if let image = NSImage(systemSymbolName: symbol, accessibilityDescription: tooltip) {
+            button.image = image
+            button.imagePosition = .imageOnly
         }
         if let tint {
             button.contentTintColor = tint

@@ -77,21 +77,27 @@ private struct EditorRootView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // Top tool bar
-            HStack(spacing: 6) {
+            // Top tool bar (clean icon + short label + single-key shortcut)
+            HStack(spacing: 4) {
                 ForEach(EditorTool.allCases) { tool in
                     Button {
                         viewModel.activeTool = tool
                     } label: {
-                        Image(systemName: tool.symbol)
-                            .frame(width: 24, height: 22)
+                        VStack(spacing: 2) {
+                            Image(systemName: tool.symbol)
+                                .font(.system(size: 13))
+                            Text(tool.title)
+                                .font(.system(size: 9, weight: .medium))
+                        }
+                        .frame(minWidth: 38, minHeight: 30)
                     }
                     .buttonStyle(.bordered)
                     .tint(viewModel.activeTool == tool ? .accentColor : nil)
-                    .help(tool.title)
+                    .keyboardShortcut(tool.shortcutKey, modifiers: [])
+                    .help("\(tool.title) (\(String(tool.shortcutKey.character).uppercased()))")
                 }
 
-                Divider().frame(height: 20)
+                Divider().frame(height: 24)
 
                 ColorPicker("", selection: $viewModel.strokeColor)
                     .labelsHidden()
@@ -148,7 +154,8 @@ private struct EditorRootView: View {
                     } label: {
                         Image(systemName: "trash")
                     }
-                    .help("Delete Selected Annotation")
+                    .keyboardShortcut(.delete, modifiers: [])
+                    .help("Delete Selected Annotation (⌫)")
                 }
 
                 Divider().frame(height: 20)
@@ -163,6 +170,23 @@ private struct EditorRootView: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
+
+            if viewModel.document.background?.isEnabled == true {
+                HStack {
+                    Image(systemName: "sparkles.rectangle.stack")
+                        .foregroundStyle(Color.accentColor)
+                    Text("Previewing background & framing. Pause background to draw or move annotations.")
+                        .font(.caption)
+                    Spacer()
+                    Button("Pause Background to Edit") {
+                        viewModel.document.background?.isEnabled = false
+                    }
+                    .controlSize(.small)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 5)
+                .background(Color.accentColor.opacity(0.10))
+            }
 
             if viewModel.activeTool == .redaction && viewModel.redactionMode != .solid {
                 HStack {
@@ -221,11 +245,12 @@ private struct EditorRootView: View {
                     StillCaptureEngine.copyToClipboard(image: exported, scale: item.scale)
                     statusMessage = "Copied \(exported.width)×\(exported.height) to clipboard"
                 }
-                .keyboardShortcut("c", modifiers: [.command, .shift])
+                .keyboardShortcut("c", modifiers: .command)
 
                 Button("Export PNG…") {
                     exportImage(asJPEG: false)
                 }
+                .keyboardShortcut("s", modifiers: .command)
 
                 Button("Export JPEG…") {
                     exportImage(asJPEG: true)

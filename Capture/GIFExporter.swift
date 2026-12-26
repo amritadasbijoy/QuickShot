@@ -276,6 +276,12 @@ private struct RecordingPreviewView: View {
     @State private var exportProgress: Double?
     @State private var exportTask: Task<Void, Never>?
     @State private var statusText: String?
+    @State private var lastSavedURL: URL?
+
+    private var sourceFileSizeText: String {
+        let bytes = (try? FileManager.default.attributesOfItem(atPath: result.fileURL.path)[.size] as? NSNumber)?.int64Value ?? 0
+        return ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    }
 
     init(result: RecordingResult, onSaveToHistory: @escaping (CaptureKind, URL, TimeInterval) -> Void) {
         self.result = result
@@ -290,6 +296,13 @@ private struct RecordingPreviewView: View {
 
     var body: some View {
         VStack(spacing: 12) {
+            HStack {
+                Text("\(Int(result.pixelSize.width))×\(Int(result.pixelSize.height))  •  \(VideoRecorderEngine.formattedDuration(result.duration))  •  \(sourceFileSizeText)")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                Spacer()
+            }
+
             VideoPlayer(player: player)
                 .frame(minHeight: 300)
                 .clipShape(RoundedRectangle(cornerRadius: 8))
@@ -360,6 +373,12 @@ private struct RecordingPreviewView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+                if let savedURL = lastSavedURL {
+                    Button("Reveal in Finder") {
+                        NSWorkspace.shared.activateFileViewerSelecting([savedURL])
+                    }
+                    .controlSize(.small)
+                }
                 Spacer()
 
                 Button("Copy MP4") {
@@ -405,6 +424,7 @@ private struct RecordingPreviewView: View {
                     try FileManager.default.copyItem(at: result.fileURL, to: dest)
                 }
                 onSaveToHistory(.video, dest, selectedDuration)
+                lastSavedURL = dest
                 statusText = "Saved MP4"
             } catch {
                 statusText = "Save failed: \(error.localizedDescription)"
@@ -438,6 +458,7 @@ private struct RecordingPreviewView: View {
                     self.exportProgress = nil
                     self.exportTask = nil
                     self.onSaveToHistory(.gif, dest, self.selectedDuration)
+                    self.lastSavedURL = dest
                     self.statusText = "Saved GIF"
                 }
             } catch {

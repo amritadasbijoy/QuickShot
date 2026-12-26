@@ -340,12 +340,20 @@ final class CaptureCoordinator {
     }
 
     func presentCaptureResult(_ result: CapturedImageResult) {
+        if settings.autoCopyToClipboard {
+            StillCaptureEngine.copyToClipboard(image: result.image, scale: result.scale)
+        }
         let historyItem = try? history.saveImageCapture(
             result,
             maxSizeMB: settings.historyMaxSizeMB,
             maxAgeDays: settings.historyMaxAgeDays
         )
-        quickAccessManager.present(result: result, historyItem: historyItem, settings: settings)
+        quickAccessManager.present(
+            result: result,
+            historyItem: historyItem,
+            autoCopied: settings.autoCopyToClipboard,
+            settings: settings
+        )
     }
 
     func showToast(_ message: String) {
