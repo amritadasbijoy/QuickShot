@@ -9,6 +9,8 @@ enum CaptureAction: String, CaseIterable, Codable, Identifiable, Sendable {
     case fullscreenCapture
     case previousAreaCapture
     case ocrCapture
+    case recordVideo
+    case scrollingCapture
 
     var id: String { rawValue }
 
@@ -19,6 +21,8 @@ enum CaptureAction: String, CaseIterable, Codable, Identifiable, Sendable {
         case .fullscreenCapture: return "Capture Fullscreen"
         case .previousAreaCapture: return "Capture Previous Area"
         case .ocrCapture: return "Capture Text (OCR)"
+        case .recordVideo: return "Record Screen (MP4 / GIF)"
+        case .scrollingCapture: return "Scrolling Capture"
         }
     }
 
@@ -29,6 +33,8 @@ enum CaptureAction: String, CaseIterable, Codable, Identifiable, Sendable {
         case .fullscreenCapture: return 3
         case .previousAreaCapture: return 4
         case .ocrCapture: return 5
+        case .recordVideo: return 6
+        case .scrollingCapture: return 7
         }
     }
 }
@@ -53,6 +59,10 @@ struct HotkeyShortcut: Codable, Equatable, Sendable {
             return HotkeyShortcut(keyCode: UInt32(kVK_ANSI_6), modifiers: ctrlShift)
         case .ocrCapture:
             return HotkeyShortcut(keyCode: UInt32(kVK_ANSI_O), modifiers: ctrlShift)
+        case .recordVideo:
+            return HotkeyShortcut(keyCode: UInt32(kVK_ANSI_V), modifiers: ctrlShift)
+        case .scrollingCapture:
+            return HotkeyShortcut(keyCode: UInt32(kVK_ANSI_S), modifiers: ctrlShift)
         }
     }
 
@@ -146,6 +156,9 @@ final class SettingsStore: ObservableObject {
         static let ocrUsesLanguageCorrection = "quickshot.ocrUsesLanguageCorrection"
         static let historyMaxSizeMB = "quickshot.historyMaxSizeMB"
         static let historyMaxAgeDays = "quickshot.historyMaxAgeDays"
+        static let recordSystemAudio = "quickshot.recordSystemAudio"
+        static let recordMicrophone = "quickshot.recordMicrophone"
+        static let videoCodec = "quickshot.videoCodec"
     }
 
     @Published var hotkeys: [CaptureAction: HotkeyShortcut] {
@@ -179,6 +192,18 @@ final class SettingsStore: ObservableObject {
 
     @Published var historyMaxAgeDays: Int {
         didSet { defaults.set(historyMaxAgeDays, forKey: Keys.historyMaxAgeDays) }
+    }
+
+    @Published var recordSystemAudio: Bool {
+        didSet { defaults.set(recordSystemAudio, forKey: Keys.recordSystemAudio) }
+    }
+
+    @Published var recordMicrophone: Bool {
+        didSet { defaults.set(recordMicrophone, forKey: Keys.recordMicrophone) }
+    }
+
+    @Published var videoCodec: VideoCodecOption {
+        didSet { defaults.set(videoCodec.rawValue, forKey: Keys.videoCodec) }
     }
 
     init(defaults: UserDefaults = .standard) {
@@ -233,6 +258,21 @@ final class SettingsStore: ObservableObject {
 
         let storedMaxAge = defaults.integer(forKey: Keys.historyMaxAgeDays)
         self.historyMaxAgeDays = storedMaxAge > 0 ? storedMaxAge : 30
+
+        if defaults.object(forKey: Keys.recordSystemAudio) != nil {
+            self.recordSystemAudio = defaults.bool(forKey: Keys.recordSystemAudio)
+        } else {
+            self.recordSystemAudio = true
+        }
+
+        self.recordMicrophone = defaults.bool(forKey: Keys.recordMicrophone)
+
+        if let rawCodec = defaults.string(forKey: Keys.videoCodec),
+           let codec = VideoCodecOption(rawValue: rawCodec) {
+            self.videoCodec = codec
+        } else {
+            self.videoCodec = .h264
+        }
     }
 
     func shortcut(for action: CaptureAction) -> HotkeyShortcut {

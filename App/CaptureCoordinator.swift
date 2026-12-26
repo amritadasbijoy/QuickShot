@@ -12,15 +12,26 @@ final class CaptureCoordinator {
     let quickAccessManager = QuickAccessManager()
     let pinnedManager = PinnedWindowManager()
     let editorController = EditorWindowController()
+    let videoRecorder = VideoRecorderEngine()
+    let recordingPreviewController = RecordingPreviewWindowController()
 
     var onOpenEditorRequested: ((CaptureItem, CGImage) -> Void)?
+    var onOpenRecordingPreviewRequested: ((RecordingResult) -> Void)?
+    var onRecordingStateChanged: (() -> Void)?
 
     private let stillEngine = StillCaptureEngine()
     private let overlayController = SelectionOverlayController()
     private let toastHUD = ToastHUDController()
 
+    private enum PendingOverlayIntent {
+        case stillCapture
+        case ocr
+        case recordVideo
+        case scrollingCapture
+    }
+
     private var isCapturing = false
-    private var pendingOCRSelection = false
+    private var pendingIntent: PendingOverlayIntent = .stillCapture
 
     init(
         settings: SettingsStore = .shared,
@@ -54,6 +65,17 @@ final class CaptureCoordinator {
         hotkeys.onTrigger = { [weak self] action in
             self?.perform(action)
         }
+
+        videoRecorder.onRecordingFinished = { [weak self] outcome in
+            guard let self else { return }
+            self.onRecordingStateChanged?()
+            switch outcome {
+            case .success(let recording):
+                self.onOpenRecordingPreviewRequested?(recording)
+            case .failure(let error):
+                self.handleCaptureError(error)
+            }
+        }
     }
 
     func start() {
@@ -68,23 +90,77 @@ final class CaptureCoordinator {
     }
 
     func perform(_ action: CaptureAction) {
+        if action == .recordVideo && videoRecorder.isRecording {
+            stopVideoRecording()
+            return
+        }
         guard !isCapturing else { return }
         guard permissions.ensureScreenRecordingPermission() else { return }
 
         switch action {
         case .areaCapture:
-            pendingOCRSelection = false
+            pendingIntent = .stillCapture
             startInteractiveCapture(initialMode: .area)
         case .windowCapture:
-            pendingOCRSelection = false
+            pendingIntent = .stillCapture
             startInteractiveCapture(initialMode: .window)
         case .fullscreenCapture:
             captureFullscreen()
         case .previousAreaCapture:
             capturePreviousArea()
         case .ocrCapture:
-            pendingOCRSelection = true
+            pendingIntent = .ocr
             startInteractiveCapture(initialMode: .area)
+        case .recordVideo:
+            pendingIntent = .recordVideo
+            startInteractiveCapture(initialMode: .area)
+        case .scrollingCapture:
+            toastHUD.show(message: "Scrolling capture is coming in Milestone 5")
+        }
+    }
+
+    func togglePauseVideoRecording() {
+        videoRecorder.togglePause()
+        onRecordingStateChanged?()
+    }
+
+    func stopVideoRecording() {
+        Task { @MainActor in
+            await videoRecorder.stopRecording()
+            onRecordingStateChanged?()
+        }
+    }
+
+    func startFullscreenRecording() {
+        guard !videoRecorder.isRecording else { return }
+        guard permissions.ensureScreenRecordingPermission() else { return }
+        let displays = DisplayGeometry.allCurrentDisplays()
+        guard let target = CoordinateSpace.display(containingAppKitPoint: NSEvent.mouseLocation, in: displays) ?? displays.first else {
+            return
+        }
+        beginVideoRecording(target: .fullscreen(display: target))
+    }
+
+    private func beginVideoRecording(target: RecordingTarget) {
+        Task { @MainActor in
+            var useMic = settings.recordMicrophone
+            if useMic {
+                let granted = await permissions.ensureMicrophonePermission()
+                if !granted {
+                    useMic = false
+                }
+            }
+            do {
+                try await videoRecorder.startRecording(
+                    target: target,
+                    captureSystemAudio: settings.recordSystemAudio,
+                    captureMicrophone: useMic,
+                    codec: settings.videoCodec
+                )
+                onRecordingStateChanged?()
+            } catch {
+                handleCaptureError(error)
+            }
         }
     }
 
@@ -143,15 +219,15 @@ final class CaptureCoordinator {
                 }
             } catch {
                 self.isCapturing = false
-                self.pendingOCRSelection = false
+                self.pendingIntent = .stillCapture
                 self.handleCaptureError(error)
             }
         }
     }
 
     private func handleOverlaySelection(_ selection: OverlaySelectionResult) {
-        let isOCR = pendingOCRSelection
-        pendingOCRSelection = false
+        let intent = pendingIntent
+        pendingIntent = .stillCapture
 
         switch selection {
         case .cancelled:
@@ -159,9 +235,13 @@ final class CaptureCoordinator {
 
         case .area(let snapshot, let pixelRect):
             defer { isCapturing = false }
+            if intent == .recordVideo {
+                beginVideoRecording(target: .area(display: snapshot.display, pixelRect: pixelRect))
+                return
+            }
             do {
                 let result = try stillEngine.crop(pixelRect: pixelRect, from: snapshot)
-                if isOCR {
+                if intent == .ocr {
                     runOCR(on: result.image)
                 } else {
                     settings.previousArea = PreviousAreaSelection(
@@ -175,6 +255,11 @@ final class CaptureCoordinator {
             }
 
         case .window(let candidate, let display):
+            if intent == .recordVideo {
+                isCapturing = false
+                beginVideoRecording(target: .window(candidate: candidate, display: display))
+                return
+            }
             Task { @MainActor in
                 defer { self.isCapturing = false }
                 do {
@@ -183,7 +268,7 @@ final class CaptureCoordinator {
                         on: display,
                         includeShadow: self.settings.includeWindowShadow
                     )
-                    if isOCR {
+                    if intent == .ocr {
                         self.runOCR(on: result.image)
                     } else {
                         self.presentCaptureResult(result)

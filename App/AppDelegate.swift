@@ -35,8 +35,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 windowDelegate: self
             )
         }
+        coordinator.onOpenRecordingPreviewRequested = { [weak self] recording in
+            guard let self else { return }
+            self.coordinator.recordingPreviewController.present(
+                result: recording,
+                history: self.coordinator.history,
+                settings: self.coordinator.settings,
+                onRegisterWindow: { [weak self] window in
+                    self?.registerRegularWindow(window)
+                },
+                windowDelegate: self
+            )
+        }
+        coordinator.onRecordingStateChanged = { [weak self] in
+            self?.updateStatusBarAppearance()
+            self?.rebuildMenu()
+        }
         setupMenuBar()
         coordinator.start()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        if coordinator.videoRecorder.isRecording {
+            let semaphore = DispatchSemaphore(value: 0)
+            Task { @MainActor in
+                await self.coordinator.videoRecorder.stopRecording()
+                semaphore.signal()
+            }
+            _ = semaphore.wait(timeout: .now() + 3.0)
+        }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -55,8 +82,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         rebuildMenu()
     }
 
+    private func updateStatusBarAppearance() {
+        guard let button = statusItem?.button else { return }
+        if coordinator.videoRecorder.isRecording {
+            let symbol = coordinator.videoRecorder.isPaused ? "pause.circle.fill" : "record.circle.fill"
+            button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Recording")
+            button.contentTintColor = .systemRed
+        } else {
+            button.image = NSImage(systemSymbolName: "camera.viewfinder", accessibilityDescription: "QuickShot")
+            button.image?.isTemplate = true
+            button.contentTintColor = nil
+        }
+    }
+
     private func rebuildMenu() {
         let menu = NSMenu()
+
+        if coordinator.videoRecorder.isRecording {
+            let pauseTitle = coordinator.videoRecorder.isPaused ? "Resume Recording" : "Pause Recording"
+            let pauseItem = NSMenuItem(title: pauseTitle, action: #selector(handleTogglePauseRecording), keyEquivalent: "")
+            pauseItem.target = self
+            menu.addItem(pauseItem)
+
+            let stopItem = NSMenuItem(title: "Stop Recording", action: #selector(handleStopRecording), keyEquivalent: "")
+            stopItem.target = self
+            menu.addItem(stopItem)
+            menu.addItem(.separator())
+        }
 
         for action in CaptureAction.allCases {
             let shortcut = coordinator.settings.shortcut(for: action)
@@ -69,6 +121,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             menuItem.representedObject = action.rawValue
             menu.addItem(menuItem)
         }
+
+        let fullscreenRec = NSMenuItem(title: "Record Fullscreen", action: #selector(handleRecordFullscreen), keyEquivalent: "")
+        fullscreenRec.target = self
+        menu.addItem(fullscreenRec)
 
         menu.addItem(.separator())
 
@@ -95,6 +151,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return
         }
         coordinator.perform(action)
+    }
+
+    @objc private func handleTogglePauseRecording() {
+        coordinator.togglePauseVideoRecording()
+    }
+
+    @objc private func handleStopRecording() {
+        coordinator.stopVideoRecording()
+    }
+
+    @objc private func handleRecordFullscreen() {
+        coordinator.startFullscreenRecording()
     }
 
     @objc private func toggleHistoryPopover() {
@@ -177,6 +245,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {
         guard let window = notification.object as? NSWindow else { return }
         coordinator.editorController.handleWindowClosed(window)
+        coordinator.recordingPreviewController.handleWindowClosed(window)
         openRegularWindows.remove(ObjectIdentifier(window))
         if openRegularWindows.isEmpty {
             NSApp.setActivationPolicy(.accessory)
@@ -381,6 +450,16 @@ private struct SettingsView: View {
 
             Section("OCR") {
                 Toggle("Use language correction (keep off for code)", isOn: $settings.ocrUsesLanguageCorrection)
+            }
+
+            Section("Screen Recording") {
+                Toggle("Record system audio", isOn: $settings.recordSystemAudio)
+                Toggle("Record microphone (mixed into one track)", isOn: $settings.recordMicrophone)
+                Picker("Video codec", selection: $settings.videoCodec) {
+                    ForEach(VideoCodecOption.allCases) { codec in
+                        Text(codec.title).tag(codec)
+                    }
+                }
             }
 
             Section("History Limits") {

@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 import Combine
 import CoreGraphics
 import Foundation
@@ -63,6 +64,62 @@ final class PermissionManager: ObservableObject {
             return
         }
         NSWorkspace.shared.open(url)
+    }
+
+    // MARK: - Microphone Permission (asked only when mic is turned on)
+
+    func ensureMicrophonePermission() async -> Bool {
+        let status = AVCaptureDevice.authorizationStatus(for: .audio)
+        switch status {
+        case .authorized:
+            return true
+        case .notDetermined:
+            let granted = await AVCaptureDevice.requestAccess(for: .audio)
+            if !granted {
+                presentPermissionAlert(
+                    title: "Microphone Permission Needed",
+                    message: "QuickShot needs Microphone access to record voiceover audio. Enable QuickShot in System Settings → Privacy & Security → Microphone.",
+                    settingsURLString: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
+                )
+            }
+            return granted
+        default:
+            presentPermissionAlert(
+                title: "Microphone Permission Denied",
+                message: "Enable QuickShot in System Settings → Privacy & Security → Microphone to record voiceover audio.",
+                settingsURLString: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
+            )
+            return false
+        }
+    }
+
+    // MARK: - Accessibility Permission (asked only on first use of Auto-Scroll)
+
+    func ensureAccessibilityPermission() -> Bool {
+        if AXIsProcessTrusted() {
+            return true
+        }
+        presentPermissionAlert(
+            title: "Accessibility Permission Needed for Auto-Scroll",
+            message: "Auto-scroll sends scroll events to capture long pages. Enable QuickShot in System Settings → Privacy & Security → Accessibility (or use Manual scrolling capture).",
+            settingsURLString: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+        )
+        return false
+    }
+
+    private func presentPermissionAlert(title: String, message: String, settingsURLString: String) {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = title
+        alert.informativeText = message
+        alert.addButton(withTitle: "Open System Settings")
+        alert.addButton(withTitle: "Cancel")
+
+        NSApp.activate(ignoringOtherApps: true)
+        if alert.runModal() == .alertFirstButtonReturn,
+           let url = URL(string: settingsURLString) {
+            NSWorkspace.shared.open(url)
+        }
     }
 
     private func presentScreenRecordingDeniedAlert(wasRevokedWhileRunning: Bool) {
