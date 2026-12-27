@@ -28,6 +28,7 @@ struct AutoScrollPolicy {
 
     private static let normalStep = 0.35
     private var step = AutoScrollPolicy.normalStep
+    private var hasScrolled = false
     private var unchangedCount = 0
     private var failedMatches = 0
     private var justScrolledBack = false
@@ -36,9 +37,15 @@ struct AutoScrollPolicy {
         switch outcome {
         case .initialized, .stitched:
             self = AutoScrollPolicy()
+            hasScrolled = true
             return .scroll(fraction: step)
 
         case .unchanged:
+            if !hasScrolled {
+                // Nothing was scrolled yet, so a still page does not mean the end.
+                hasScrolled = true
+                return .scroll(fraction: step)
+            }
             if justScrolledBack {
                 // Back at the last good position: go on with the smaller step.
                 justScrolledBack = false
@@ -48,10 +55,21 @@ struct AutoScrollPolicy {
             return unchangedCount >= 2 ? .finishAtEnd : .scroll(fraction: step)
 
         case .lowConfidence:
+            if !hasScrolled {
+                // Nothing was scrolled yet, so a playing video changed the page, not a lost position.
+                hasScrolled = true
+                return .scroll(fraction: step)
+            }
             unchangedCount = 0
             failedMatches += 1
             if failedMatches == 1 { return .wait } // the page may still be moving
             if failedMatches >= 6 { return .finishLost }
+            if justScrolledBack {
+                // Already back at the last good position, but the page itself changed.
+                // Going back further would only lose the place, so go on with the smaller step.
+                justScrolledBack = false
+                return .scroll(fraction: step)
+            }
             let back = step
             step = max(0.1, step / 2)
             justScrolledBack = true
@@ -82,6 +100,7 @@ final class ScrollingCaptureEngine: ObservableObject {
     private var captureTask: Task<Void, Never>?
     private var hudPanel: NSPanel?
     private var borderPanel: NSPanel?
+    private var panelWaitAttempts = 0
     private var globalEscMonitor: Any?
     private var localEscMonitor: Any?
 
@@ -111,12 +130,19 @@ final class ScrollingCaptureEngine: ObservableObject {
 
         showBorderAndHUD(display: display, pixelRect: pixelRect, permissions: permissions)
         installEscapeMonitors()
+        panelWaitAttempts = 0
         startCaptureLoop()
     }
 
     func switchMode(to newMode: ScrollingCaptureMode, permissions: PermissionManager) {
         if newMode == .auto && !permissions.ensureAccessibilityPermission() {
             return
+        }
+        if newMode == .auto, mode != .auto, framesStitched <= 1 {
+            // Nothing is joined yet: start from the page as it looks now. Since the first frame,
+            // pictures may have finished loading or a video may have moved on.
+            stitcher = FrameStitcher(maxOutputHeight: 20_000)
+            framesStitched = 0
         }
         mode = newMode
         statusMessage = newMode == .manual
@@ -234,7 +260,20 @@ final class ScrollingCaptureEngine: ObservableObject {
 
         let ownPID = ProcessInfo.processInfo.processIdentifier
         let ownWindows = content.windows.filter { $0.owningApplication?.processID == ownPID }
-        let filter = SCContentFilter(display: scDisplay, excludingWindows: ownWindows)
+        // New panels take a moment to be listed. Until then they cannot be left out of the picture,
+        // and the control bar would end up in the first frame.
+        let listed = Set(ownWindows.map { Int($0.windowID) })
+        let panels = [hudPanel, borderPanel].compactMap { $0?.windowNumber }
+        if !panels.allSatisfy(listed.contains), panelWaitAttempts < 10 {
+            panelWaitAttempts += 1
+            return nil
+        }
+        // The Dock slides in and out over the page, so it is left out too. Its windows below layer 1
+        // are the wallpaper.
+        let dockWindows = content.windows.filter {
+            $0.owningApplication?.bundleIdentifier == "com.apple.dock" && $0.windowLayer > 0
+        }
+        let filter = SCContentFilter(display: scDisplay, excludingWindows: ownWindows + dockWindows)
         let config = SCStreamConfiguration()
         config.sourceRect = CGRect(
             x: pixelRect.minX / display.scale,

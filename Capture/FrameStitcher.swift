@@ -411,10 +411,79 @@ final class FrameStitcher {
         let isTinyChange = Double(changedRows.reduce(0, +)) <= Double(rows * allBins) * 0.005
 
         let moving = (0..<allBins).filter { changedRows[$0] * 4 >= mostChanged }
-        let bins = moving.count
-        let previous = selectBins(moving, from: previousAll, rows: rows, bins: allBins)
-        let current = selectBins(moving, from: currentAll, rows: rows, bins: allBins)
+        func match(_ bins: [Int], ignoringChanges: Bool = false) -> Int? {
+            bestShift(
+                previous: selectBins(bins, from: previousAll, rows: rows, bins: allBins),
+                current: selectBins(bins, from: currentAll, rows: rows, bins: allBins),
+                rows: rows,
+                bins: bins.count,
+                ignoringChanges: ignoringChanges
+            )
+        }
 
+        let best: Int
+        var otherColumns: Set<Int> = [] // bins that scrolled by a different amount
+        if let whole = match(moving) {
+            best = whole
+        } else {
+            // Side columns can scroll by their own amount, so match each moving column alone and
+            // follow the middle one. Following a side column would skip part of the page.
+            var columns: [[Int]] = []
+            for bin in moving {
+                if let last = columns.last?.last, bin - last <= 2 {
+                    columns[columns.count - 1].append(bin)
+                } else {
+                    columns.append([bin])
+                }
+            }
+            func distanceToMiddle(_ column: [Int]) -> Int {
+                column.map { abs($0 * 2 + 1 - allBins) }.min() ?? allBins
+            }
+            if columns.count > 1,
+               let middle = columns.min(by: { distanceToMiddle($0) < distanceToMiddle($1) }),
+               let shift = match(middle) ?? match(middle, ignoringChanges: true), shift > 0 {
+                best = shift
+                for column in columns where column != middle {
+                    if let other = match(column), abs(other - best) <= 2 { continue }
+                    otherColumns.formUnion(column)
+                }
+            } else if let shift = match(moving, ignoringChanges: true) {
+                best = shift
+            } else {
+                return isTinyChange ? .still : .unknown
+            }
+        }
+        guard best > 0 else { return .still }
+
+        // A bin is fixed when "did not move" explains it far better than the scroll does.
+        // Columns that scrolled differently are treated the same way: shown once.
+        var fixedColumns: [Range<Int>] = []
+        for bin in 0..<allBins {
+            var stillError: Float = 0
+            var scrollError: Float = 0
+            for row in 0..<(rows - best) {
+                let value = currentAll[row * allBins + bin]
+                stillError += min(maxBinDifference, abs(value - previousAll[row * allBins + bin]))
+                scrollError += min(maxBinDifference, abs(value - previousAll[(row + best) * allBins + bin]))
+            }
+            guard otherColumns.contains(bin) || (scrollError >= 20 && stillError <= scrollError * 0.25) else { continue }
+            let range = (bin * width / allBins)..<((bin + 1) * width / allBins)
+            if let last = fixedColumns.last, last.upperBound == range.lowerBound {
+                fixedColumns[fixedColumns.count - 1] = last.lowerBound..<range.upperBound
+            } else {
+                fixedColumns.append(range)
+            }
+        }
+        return .moved(rows: best, fixedColumns: fixedColumns)
+    }
+
+    /// Best shift for the given bins, or nil when it is not clear enough to trust.
+    ///
+    /// With `ignoringChanges`, only the parts that line up exactly count, so a playing video, a
+    /// photo slider or a floating button does not hide the scrolling of the page around it.
+    private static func bestShift(
+        previous: [Float], current: [Float], rows: Int, bins: Int, ignoringChanges: Bool
+    ) -> Int? {
         var scratch = [Float](repeating: 0, count: rows * bins)
         func difference(_ a: [Float], _ rowA: Int, _ b: [Float], _ rowB: Int, rows: Int) -> Float {
             let count = vDSP_Length(rows * bins)
@@ -444,40 +513,70 @@ final class FrameStitcher {
         let currentTotals = structureTotals(current)
         let requiredStructure = max(40, previousTotals[rows - 1] * 0.05)
 
+        // Visible structure of each single cell that changed, for matching piece by piece. Cells that
+        // look the same in both frames say nothing about scrolling: a floating button never moves.
+        var cellStructure = [Float](repeating: 0, count: ignoringChanges ? rows * bins : 0)
+        var totalStructure: Float = 0
+        var unchangedStructure: Float = 0
+        if ignoringChanges {
+            for index in bins..<(rows * bins) {
+                let structure = min(maxBinDifference, abs(current[index] - current[index - bins]))
+                totalStructure += structure
+                if abs(current[index] - previous[index]) > 2 || abs(current[index - bins] - previous[index - bins]) > 2 {
+                    cellStructure[index] = structure
+                } else {
+                    unchangedStructure += structure
+                }
+            }
+        }
+        var pairs = [Float](repeating: 0, count: ignoringChanges ? rows * bins : 0)
+        /// Structure of the edges that look the same in both frames (full weight at 0, none from 2).
+        /// Both sides of an edge must match, because plain background alone matches almost anywhere.
+        func matchedStructure(shift: Int, overlap: Int) -> Float {
+            let count = vDSP_Length(overlap * bins)
+            _ = difference(previous, shift, current, 0, rows: overlap) // leaves the differences in scratch
+            var slope: Float = -0.5
+            var one: Float = 1
+            var zero: Float = 0
+            var sum: Float = 0
+            vDSP_vsmsa(scratch, 1, &slope, &one, &scratch, 1, count)
+            vDSP_vclip(scratch, 1, &zero, &one, &scratch, 1, count)
+            let pairCount = vDSP_Length((overlap - 1) * bins)
+            scratch.withUnsafeBufferPointer { same in
+                vDSP_vmul(same.baseAddress!, 1, same.baseAddress! + bins, 1, &pairs, 1, pairCount)
+            }
+            cellStructure.withUnsafeBufferPointer { structure in
+                vDSP_dotpr(pairs, 1, structure.baseAddress! + bins, 1, &sum, pairCount)
+            }
+            return sum / Float(bins)
+        }
+
         let minOverlap = max(20, rows / 10)
         var scores = [Float](repeating: 0, count: rows - minOverlap + 1)
         for shift in scores.indices {
             let overlap = rows - shift
             let structure = (previousTotals[rows - 1] - previousTotals[shift] + currentTotals[overlap - 1]) / 2
             guard structure >= requiredStructure else { continue }
+            if ignoringChanges {
+                let matched = matchedStructure(shift: shift, overlap: overlap)
+                scores[shift] = matched >= max(40, structure * 0.05) ? matched : 0
+                continue
+            }
             scores[shift] = structure - 3 * difference(previous, shift, current, 0, rows: overlap)
         }
 
         guard let best = scores.indices.max(by: { scores[$0] < scores[$1] }), scores[best] > 0,
               !scores.indices.contains(where: { abs($0 - best) > 2 && scores[$0] >= scores[best] * 0.7 }) else {
-            return isTinyChange ? .still : .unknown
+            // No scroll found. It is a still page only when most of it looks the same.
+            return unchangedStructure > totalStructure * 0.5 ? 0 : nil
         }
-        guard best > 0 else { return .still }
-
-        // A bin is fixed when "did not move" explains it far better than the scroll does.
-        var fixedColumns: [Range<Int>] = []
-        for bin in 0..<allBins {
-            var stillError: Float = 0
-            var scrollError: Float = 0
-            for row in 0..<(rows - best) {
-                let value = currentAll[row * allBins + bin]
-                stillError += min(maxBinDifference, abs(value - previousAll[row * allBins + bin]))
-                scrollError += min(maxBinDifference, abs(value - previousAll[(row + best) * allBins + bin]))
-            }
-            guard scrollError >= 20, stillError <= scrollError * 0.25 else { continue }
-            let range = (bin * width / allBins)..<((bin + 1) * width / allBins)
-            if let last = fixedColumns.last, last.upperBound == range.lowerBound {
-                fixedColumns[fixedColumns.count - 1] = last.lowerBound..<range.upperBound
-            } else {
-                fixedColumns.append(range)
-            }
+        // Evenly spaced rows (lists, menus) can line up by chance, so the scroll must also explain
+        // the whole screen better than "nothing moved" does.
+        if ignoringChanges, best > 0,
+           difference(previous, best, current, 0, rows: rows - best) >= difference(previous, 0, current, 0, rows: rows - best) {
+            return nil
         }
-        return .moved(rows: best, fixedColumns: fixedColumns)
+        return best
     }
 
     private static func selectBins(_ selected: [Int], from signature: [Float], rows: Int, bins: Int) -> [Float] {

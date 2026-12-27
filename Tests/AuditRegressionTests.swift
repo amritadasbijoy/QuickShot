@@ -124,6 +124,40 @@ final class AuditRegressionTests: XCTestCase {
         )
     }
 
+    func testOverlayTextErrorDoesNotCloseTheApp() {
+        // A wrong font value makes the system text code throw, like the crash in the capture overlay.
+        let broken: [NSAttributedString.Key: Any] = [.font: "not a font"]
+        XCTAssertEqual(QSSafeTextSize("X:1 Y:2", broken), .zero)
+        let good: [NSAttributedString.Key: Any] = [.font: NSFont.monospacedSystemFont(ofSize: 11, weight: .semibold)]
+        XCTAssertGreaterThan(QSSafeTextSize("X:1 Y:2", good).width, 0)
+    }
+
+    @MainActor
+    func testClickDoesNotLeaveATinyElement() {
+        let viewModel = EditorViewModel(baseImage: noisePage(width: 100, height: 100, blank: nil), document: AnnotationDocument())
+        func draw(_ size: CGSize) {
+            let element = AnnotationElement(
+                frame: CGRect(origin: CGPoint(x: 10, y: 10), size: size),
+                style: .defaultRed,
+                kind: .redaction(mode: .solid, intensity: 1)
+            )
+            viewModel.beginDragTransaction()
+            viewModel.document.elements.append(element)
+            viewModel.selectedElementID = element.id
+            viewModel.discardIfTooSmall(elementID: element.id, minimumSize: 4)
+            viewModel.endDragTransaction(actionName: "Add Annotation")
+        }
+
+        draw(CGSize(width: 2, height: 2))
+        XCTAssertTrue(viewModel.document.elements.isEmpty)
+        XCTAssertNil(viewModel.selectedElementID)
+        XCTAssertFalse(viewModel.undoManager.canUndo, "A click must not add an undo step")
+
+        draw(CGSize(width: 50, height: 2)) // a thin horizontal line is real
+        XCTAssertEqual(viewModel.document.elements.count, 1)
+        XCTAssertTrue(viewModel.undoManager.canUndo)
+    }
+
     // MARK: - History
 
     @MainActor
@@ -239,6 +273,87 @@ final class AuditRegressionTests: XCTestCase {
         }
     }
 
+    func testSideColumnThatScrollsDifferentlyDoesNotBlockTheFeed() throws {
+        // Like Facebook: the feed scrolls 100 px per step, the right column only 10 px, then stops.
+        // The right column overlaps more, so it must not be followed just for matching better.
+        let feed = noisePage(width: 200, height: 900, blank: nil)
+        let side = noisePage(width: 160, height: 400, blank: nil)
+        func frame(_ offset: Int, side sideOffset: Int) -> CGImage {
+            let ctx = CGContext(
+                data: nil, width: 600, height: 300, bitsPerComponent: 8, bytesPerRow: 0,
+                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            )!
+            ctx.setFillColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1))
+            ctx.fill(CGRect(x: 0, y: 0, width: 600, height: 300))
+            ctx.draw(view(of: feed, at: offset), in: CGRect(x: 200, y: 0, width: 200, height: 300))
+            ctx.draw(view(of: side, at: sideOffset), in: CGRect(x: 440, y: 0, width: 160, height: 300))
+            return ctx.makeImage()!
+        }
+
+        let stitcher = FrameStitcher()
+        XCTAssertEqual(stitcher.append(frame: frame(0, side: 0)), .initialized)
+        for (step, sideOffset) in [(1, 10), (2, 20), (3, 20)] {
+            XCTAssertEqual(
+                stitcher.append(frame: frame(step * 100, side: sideOffset)),
+                .stitched(addedPixels: 100, totalHeight: 300 + step * 100)
+            )
+        }
+        let result = try XCTUnwrap(stitcher.finalizeImage())
+        let stitchedFeed = try XCTUnwrap(result.cropping(to: CGRect(x: 200, y: 0, width: 200, height: 600)))
+        let expectedFeed = try XCTUnwrap(feed.cropping(to: CGRect(x: 0, y: 0, width: 200, height: 600)))
+        XCTAssertEqual(bytes(stitchedFeed), bytes(expectedFeed))
+    }
+
+    func testPlayingVideoDoesNotBlockScrolling() {
+        // The top 80 rows of the page are a video that shows a new picture in every frame.
+        let page = noisePage(width: 200, height: 900, blank: nil)
+        let video = noisePage(width: 200, height: 1500, blank: nil)
+        func frame(_ offset: Int, picture: Int) -> CGImage {
+            let ctx = CGContext(
+                data: nil, width: 200, height: 300, bitsPerComponent: 8, bytesPerRow: 0,
+                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            )!
+            ctx.draw(view(of: page, at: offset), in: CGRect(x: 0, y: 0, width: 200, height: 300))
+            let part = video.cropping(to: CGRect(x: 0, y: 900 + picture * 190, width: 200, height: 80))!
+            ctx.draw(part, in: CGRect(x: 0, y: 220 + offset, width: 200, height: 80))
+            return ctx.makeImage()!
+        }
+
+        let stitcher = FrameStitcher()
+        XCTAssertEqual(stitcher.append(frame: frame(0, picture: 0)), .initialized)
+        XCTAssertEqual(stitcher.append(frame: frame(0, picture: 1)), .unchanged)
+        XCTAssertEqual(stitcher.append(frame: frame(60, picture: 2)), .stitched(addedPixels: 60, totalHeight: 360))
+    }
+
+    func testSlidingPhotosAndFloatingButtonDoNotBlockScrolling() {
+        // A photo slider fills the lower part of the screen and a button floats on the right edge.
+        let text = noisePage(width: 400, height: 900, blank: nil)
+        let photos = noisePage(width: 400, height: 1500, blank: nil)
+        let button = noisePage(width: 25, height: 1500, blank: nil)
+        func frame(_ offset: Int, photo: Int) -> CGImage {
+            let ctx = CGContext(
+                data: nil, width: 400, height: 300, bitsPerComponent: 8, bytesPerRow: 0,
+                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            )!
+            ctx.draw(view(of: text, at: offset), in: CGRect(x: 0, y: 0, width: 400, height: 300))
+            let part = photos.cropping(to: CGRect(x: 0, y: 900 + photo * 190, width: 400, height: 180))!
+            ctx.draw(part, in: CGRect(x: 0, y: offset - 40, width: 400, height: 180)) // starts 160 px down the page
+            let floating = button.cropping(to: CGRect(x: 0, y: 1300, width: 25, height: 200))!
+            ctx.draw(floating, in: CGRect(x: 375, y: 50, width: 25, height: 200))
+            return ctx.makeImage()!
+        }
+
+        let stitcher = FrameStitcher()
+        XCTAssertEqual(stitcher.append(frame: frame(0, photo: 0)), .initialized)
+        XCTAssertEqual(stitcher.append(frame: frame(50, photo: 1)), .stitched(addedPixels: 50, totalHeight: 350))
+    }
+
+    func testAutoScrollStartsDownWhenAVideoIsPlaying() {
+        var policy = AutoScrollPolicy()
+        XCTAssertEqual(policy.next(after: .lowConfidence), .scroll(fraction: 0.35))
+        XCTAssertEqual(policy.next(after: .lowConfidence), .wait)
+    }
+
     func testRepeatingContentIsNotGuessed() {
         let stitcher = FrameStitcher()
         let stripes = stripedPage(width: 200, height: 900, period: 20)
@@ -260,12 +375,16 @@ final class AuditRegressionTests: XCTestCase {
         XCTAssertEqual(policy.next(after: .lowConfidence), .wait)
         XCTAssertEqual(policy.next(after: .lowConfidence), .scroll(fraction: -0.35))
         XCTAssertEqual(policy.next(after: .unchanged), .scroll(fraction: 0.175))
+        // Losing the place right after going back must not scroll up again.
+        XCTAssertEqual(policy.next(after: .lowConfidence), .scroll(fraction: -0.175))
+        XCTAssertEqual(policy.next(after: .lowConfidence), .scroll(fraction: 0.1))
 
         var actions: [AutoScrollPolicy.Action] = []
         for _ in 0..<10 { actions.append(policy.next(after: .lowConfidence)) }
         XCTAssertTrue(actions.contains(.finishLost))
 
         policy = AutoScrollPolicy()
+        XCTAssertEqual(policy.next(after: .unchanged), .scroll(fraction: 0.35)) // before the first scroll
         XCTAssertEqual(policy.next(after: .unchanged), .scroll(fraction: 0.35))
         XCTAssertEqual(policy.next(after: .unchanged), .finishAtEnd)
     }

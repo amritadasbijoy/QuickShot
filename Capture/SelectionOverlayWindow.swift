@@ -487,7 +487,8 @@ private final class SelectionOverlayView: NSView {
             .font: NSFont.systemFont(ofSize: 12, weight: .medium),
             .foregroundColor: NSColor.white
         ]
-        let size = (text as NSString).size(withAttributes: attrs)
+        let size = QSSafeTextSize(text, attrs)
+        guard size.width > 0 else { return }
         let pillW = size.width + 24
         let pillH = size.height + 12
         let pillRect = CGRect(
@@ -500,10 +501,7 @@ private final class SelectionOverlayView: NSView {
         NSColor.black.withAlphaComponent(0.75).setFill()
         path.fill()
 
-        (text as NSString).draw(
-            at: CGPoint(x: pillRect.minX + 12, y: pillRect.minY + 6),
-            withAttributes: attrs
-        )
+        QSSafeDrawText(text, CGPoint(x: pillRect.minX + 12, y: pillRect.minY + 6), attrs)
     }
 
     private func drawBadge(text: String, near origin: CGPoint) {
@@ -511,7 +509,8 @@ private final class SelectionOverlayView: NSView {
             .font: NSFont.monospacedSystemFont(ofSize: 11, weight: .semibold),
             .foregroundColor: NSColor.white
         ]
-        let textSize = (text as NSString).size(withAttributes: attrs)
+        let textSize = QSSafeTextSize(text, attrs)
+        guard textSize.width > 0 else { return }
         let paddingX: CGFloat = 8
         let paddingY: CGFloat = 4
         let badgeW = textSize.width + paddingX * 2
@@ -525,9 +524,6 @@ private final class SelectionOverlayView: NSView {
         NSColor.black.withAlphaComponent(0.78).setFill()
         path.fill()
 
-        (text as NSString).draw(
-            at: CGPoint(x: rect.minX + paddingX, y: rect.minY + paddingY),
-            withAttributes: attrs
-        )
+        QSSafeDrawText(text, CGPoint(x: rect.minX + paddingX, y: rect.minY + paddingY), attrs)
     }
 }

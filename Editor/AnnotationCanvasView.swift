@@ -128,6 +128,16 @@ final class EditorViewModel: ObservableObject {
         registerUndo(from: before, to: document, actionName: actionName)
     }
 
+    /// Removes a just-drawn element when the drag was too small to be on purpose, such as a click.
+    func discardIfTooSmall(elementID: UUID, minimumSize: CGFloat) {
+        guard let element = document.elements.first(where: { $0.id == elementID }),
+              max(element.frame.width, element.frame.height) < minimumSize else { return }
+        document.elements.removeAll { $0.id == elementID }
+        if selectedElementID == elementID {
+            selectedElementID = nil
+        }
+    }
+
     func commitMutation(actionName: String, _ mutation: () -> Void) {
         let before = document
         mutation()
@@ -298,7 +308,9 @@ struct AnnotationCanvasView: View {
                         .onEnded { value in
                             guard !isBackgroundActive else { return }
                             let pixelPoint = mapping.imagePoint(from: value.location)
-                            handleDragEnded(at: pixelPoint)
+                            // 4 points on screen, in image pixels
+                            let minimumSize = 4 * mapping.visibleRect.width / max(displayW, 1)
+                            handleDragEnded(at: pixelPoint, minimumSize: minimumSize)
                         }
                 )
             }
@@ -530,13 +542,16 @@ struct AnnotationCanvasView: View {
         }
     }
 
-    private func handleDragEnded(at point: CGPoint) {
+    private func handleDragEnded(at point: CGPoint, minimumSize: CGFloat) {
         switch activeDragMode {
         case .movingElement:
             viewModel.endDragTransaction(actionName: "Move Annotation")
         case .resizingElement:
             viewModel.endDragTransaction(actionName: "Resize Annotation")
         case .creatingElement:
+            if let draftElementID {
+                viewModel.discardIfTooSmall(elementID: draftElementID, minimumSize: minimumSize)
+            }
             viewModel.endDragTransaction(actionName: "Add Annotation")
         case .cropping:
             if let crop = draftCropRect, crop.width >= 10, crop.height >= 10 {
